@@ -70,8 +70,12 @@ function Read-AndroidLintXml {
     )
 
     [xml]$document = Get-Content -Raw -LiteralPath $Path -Encoding utf8 -ErrorAction Stop
-    if ($null -eq $document.issues) {
-        throw "Lint XML root is not 'issues'."
+    if (
+        $null -eq $document.issues -or
+        [string]$document.issues.format -notmatch '^\d+$' -or
+        [string]$document.issues.by -notmatch '(?i)^lint(?:\s|$)'
+    ) {
+        throw "Lint XML does not contain a complete Android Lint producer header."
     }
 
     $findings = [Collections.Generic.List[object]]::new()
@@ -107,12 +111,23 @@ function Read-AndroidLintSarif {
 
     $document = Get-Content -Raw -LiteralPath $Path -Encoding utf8 -ErrorAction Stop |
         ConvertFrom-Json -Depth 100 -ErrorAction Stop
-    if ([string]$document.version -ne "2.1.0" -or $null -eq $document.runs) {
+    if ([string]$document.version -ne "2.1.0" -or @($document.runs).Count -eq 0) {
         throw "Lint SARIF has an unsupported structure."
     }
 
     $findings = [Collections.Generic.List[object]]::new()
     foreach ($run in @($document.runs)) {
+        if (
+            $null -eq $run.PSObject.Properties["tool"] -or
+            $null -eq $run.tool.PSObject.Properties["driver"] -or
+            [string]$run.tool.driver.name -notmatch '(?i)^Android Lint(?:\s|$)' -or
+            $null -eq $run.PSObject.Properties["invocations"] -or
+            @($run.invocations).Count -eq 0 -or
+            @($run.invocations | Where-Object { $_.executionSuccessful -eq $true }).Count -eq 0 -or
+            $null -eq $run.PSObject.Properties["results"]
+        ) {
+            throw "Lint SARIF run is not a complete successful Android Lint run."
+        }
         foreach ($item in @($run.results)) {
             if ($null -eq $item) {
                 continue

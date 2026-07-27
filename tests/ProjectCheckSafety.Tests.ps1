@@ -87,6 +87,7 @@ try {
   "version": "2.1.0",
   "runs": [{
     "tool": { "driver": { "name": "Android Lint" } },
+    "invocations": [{ "executionSuccessful": true }],
     "results": [{
       "ruleId": "UnsafeBroadcastReceiver",
       "level": "error",
@@ -135,6 +136,33 @@ try {
         -Artifacts @([pscustomobject]@{ Path = $brokenXmlPath; Module = ":app"; Variant = "debug" }) `
         -RequiredScopes @([pscustomobject]@{ Module = ":app"; Variant = "debug" })
     Assert-Equal "ERROR" $brokenResult.state "Rikkinäinen lint-XML ei ole ERROR."
+
+    $incompleteXmlPath = Join-Path $lintStaging "lint-results-app-debug-incomplete.xml"
+    Set-Content -LiteralPath $incompleteXmlPath -Encoding utf8 -Value '<issues format="6"></issues>'
+    $incompleteXmlResult = Test-AndroidLintArtifacts `
+        -ProjectRoot $temporaryRoot -StagingRoot $lintStaging -RunId "lint-run" `
+        -RunStartedAt $runStartedAt -GradleExitCode 0 `
+        -Artifacts @([pscustomobject]@{ Path = $incompleteXmlPath; Module = ":app"; Variant = "debug" }) `
+        -RequiredScopes @([pscustomobject]@{ Module = ":app"; Variant = "debug" })
+    Assert-Equal "ERROR" $incompleteXmlResult.state "Tuottajatiedoton vajaa lint-XML hyväksyttiin."
+
+    $incompleteSarifPath = Join-Path $lintStaging "lint-results-app-debug-incomplete.sarif"
+    Set-Content -LiteralPath $incompleteSarifPath -Encoding utf8 -Value '{"version":"2.1.0","runs":[{"results":[]}]}'
+    $incompleteSarifResult = Test-AndroidLintArtifacts `
+        -ProjectRoot $temporaryRoot -StagingRoot $lintStaging -RunId "lint-run" `
+        -RunStartedAt $runStartedAt -GradleExitCode 0 `
+        -Artifacts @([pscustomobject]@{ Path = $incompleteSarifPath; Module = ":app"; Variant = "debug" }) `
+        -RequiredScopes @([pscustomobject]@{ Module = ":app"; Variant = "debug" })
+    Assert-Equal "ERROR" $incompleteSarifResult.state "Vajaa runs/results-SARIF hyväksyttiin."
+
+    $foreignSarifPath = Join-Path $lintStaging "lint-results-app-debug-foreign.sarif"
+    Set-Content -LiteralPath $foreignSarifPath -Encoding utf8 -Value '{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"Other Scanner"}},"invocations":[{"executionSuccessful":true}],"results":[]}]}'
+    $foreignSarifResult = Test-AndroidLintArtifacts `
+        -ProjectRoot $temporaryRoot -StagingRoot $lintStaging -RunId "lint-run" `
+        -RunStartedAt $runStartedAt -GradleExitCode 0 `
+        -Artifacts @([pscustomobject]@{ Path = $foreignSarifPath; Module = ":app"; Variant = "debug" }) `
+        -RequiredScopes @([pscustomobject]@{ Module = ":app"; Variant = "debug" })
+    Assert-Equal "ERROR" $foreignSarifResult.state "Muun työkalun SARIF hyväksyttiin Android Lint -tulokseksi."
 
     $wrongScopeResult = Test-AndroidLintArtifacts `
         -ProjectRoot $temporaryRoot -StagingRoot $lintStaging -RunId "lint-run" `
