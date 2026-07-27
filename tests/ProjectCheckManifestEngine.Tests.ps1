@@ -187,6 +187,11 @@ include(":app", ":baselineprofile")
         )
     $driftRoot = New-TestProject -Name "scope" -Manifest $driftManifest -Settings @'
 /* include(":block-commented") */
+val escapedExample = "include(\":escaped-string\") and includeBuild(\"escaped-build\")"
+val multilineExample = """
+    include(":raw-string")
+    includeBuild("raw-build")
+"""
 include(":app", ":core:model")
 include ':feature:deep:ui' // include(":line-commented")
 includeBuild("build-logic")
@@ -197,6 +202,10 @@ includeBuild("build-logic")
     Assert-True ($scopeResult.settingsModules -contains ":core:model") "Moniosaista moduulipolkua ei löydetty."
     Assert-True ($scopeResult.includedBuilds -contains "build-logic") "includeBuildiä ei löydetty."
     Assert-True ($scopeResult.settingsModules -notcontains ":commented") "Kommentoitu include tulkittiin moduuliksi."
+    Assert-True ($scopeResult.settingsModules -notcontains ":escaped-string") "Escapatun merkkijonon include tulkittiin moduuliksi."
+    Assert-True ($scopeResult.settingsModules -notcontains ":raw-string") "Monirivisen raw-merkkijonon include tulkittiin moduuliksi."
+    Assert-True ($scopeResult.includedBuilds -notcontains "escaped-build") "Escapatun merkkijonon includeBuild tulkittiin buildiksi."
+    Assert-True ($scopeResult.includedBuilds -notcontains "raw-build") "Monirivisen raw-merkkijonon includeBuild tulkittiin buildiksi."
 
     $groovyManifest = New-Manifest `
         -ProjectId "com.example.groovy" `
@@ -245,6 +254,21 @@ includeBuild("build-logic")
     Assert-Equal "TASK_UNAVAILABLE" $requiredResult.reasonCode "Puuttuva vaadittu tehtävä sai väärän syykoodin."
     Assert-Equal 1 $requiredContext.taskListInvocationCount "Capability-listaus ei käynnistynyt täsmälleen kerran."
     Assert-Equal "tasks|--all|--console=plain" (@($script:requiredProviderRequest.arguments) -join "|") "Capability-listauksen argumentit ovat väärät."
+
+    $normalizedTaskRequests = [Collections.Generic.List[object]]::new()
+    $normalizedTaskResult = Invoke-AndroidManifestPhase `
+        -ProjectRoot $cornersClone `
+        -Phase "test" `
+        -ExecutionContext (New-AndroidCheckExecutionContext) `
+        -TaskListProvider { @("app:testDebugUnitTest - Runs the app tests") } `
+        -ProcessInvoker {
+            param($Request)
+            $script:normalizedTaskRequests.Add($Request)
+            [pscustomobject]@{ exitCode = 0; timedOut = $false; cancelled = $false; displayCommand = "fake gradle" }
+        }
+    Assert-Equal "CLEAN" $normalizedTaskResult.state "Gradlen app:task-muotoa ei normalisoitu manifestin :app:task-muotoon."
+    Assert-Equal 1 $normalizedTaskRequests.Count "Normalisoidun tehtävän ajo ei käynnistynyt täsmälleen kerran."
+    Assert-True ($normalizedTaskRequests[0].arguments -contains ":app:testDebugUnitTest") "Manifestin täsmällinen tehtäväpolku ei säilynyt ajossa."
 
     $optionalManifest = New-Manifest `
         -ProjectId "com.example.optional" `
@@ -318,6 +342,74 @@ includeBuild("build-logic")
     Assert-True (@($includedRequests | Where-Object { (@($_.arguments) -join "|") -eq "-p|build-logic|build" }).Count -eq 1) "Included buildin -p-argumenttilista on väärä."
     Assert-Equal ([TimeSpan]::FromMinutes(7)) $includedRequests[0].timeout "Manifestin timeout-override ei välittynyt."
 
+    $derivedIncludedManifest = New-Manifest `
+        -ProjectId "com.example.derivedincluded" `
+        -Modules @(
+            (New-Module -Id "app" -GradlePath ":app" -BuildTasks @((New-Task ":app:assembleDebug" "derived")) -TestTasks @((New-Task ":app:testDebugUnitTest")))
+        ) `
+        -IncludedBuilds @(
+            [ordered]@{
+                id = "build-logic"
+                path = "build-logic"
+                type = "included-build"
+                tasks = [ordered]@{
+                    build = @((New-Task "build" "derived"))
+                    test = @()
+                    lint = @()
+                    ktlint = @()
+                    detekt = @()
+                    stability = @()
+                }
+            }
+        )
+    $derivedIncludedRoot = New-TestProject -Name "derived-included" -Manifest $derivedIncludedManifest -Settings @'
+include(":app")
+includeBuild("build-logic")
+'@
+    $temporaryRoots.Add($derivedIncludedRoot)
+
+    $falseAcceptRequests = [Collections.Generic.List[object]]::new()
+    $falseAcceptContext = New-AndroidCheckExecutionContext
+    $falseAcceptResult = Invoke-AndroidManifestPhase `
+        -ProjectRoot $derivedIncludedRoot `
+        -Phase "build" `
+        -ExecutionContext $falseAcceptContext `
+        -TaskListProvider {
+            param($Request)
+            $script:falseAcceptRequests.Add($Request)
+            if (@($Request.arguments) -contains "-p") {
+                return @("test")
+            }
+            return @("app:assembleDebug", "build")
+        } `
+        -ProcessInvoker { throw "Included buildin puuttuvaa tehtävää ei saa hyväksyä pääbuildin listasta." }
+    Assert-Equal "ERROR" $falseAcceptResult.state "Pääbuildin samanniminen tehtävä hyväksyi included buildistä puuttuvan tehtävän."
+    Assert-Equal "TASK_UNAVAILABLE" $falseAcceptResult.reasonCode "Included buildin puuttuva tehtävä sai väärän syykoodin."
+    Assert-Equal 2 $falseAcceptContext.taskListInvocationCount "Pääbuildiä ja included buildiä ei listattu erikseen."
+    Assert-True (@($falseAcceptRequests | Where-Object { (@($_.arguments) -join "|") -eq "tasks|--all|--console=plain" }).Count -eq 1) "Pääbuildin capability-pyyntö on väärä."
+    Assert-True (@($falseAcceptRequests | Where-Object { (@($_.arguments) -join "|") -eq "-p|build-logic|tasks|--all|--console=plain" }).Count -eq 1) "Included buildin capability-pyynnöstä puuttuu oikea -p-polku."
+
+    $falseRejectRequests = [Collections.Generic.List[object]]::new()
+    $falseRejectContext = New-AndroidCheckExecutionContext
+    $falseRejectResult = Invoke-AndroidManifestPhase `
+        -ProjectRoot $derivedIncludedRoot `
+        -Phase "build" `
+        -ExecutionContext $falseRejectContext `
+        -TaskListProvider {
+            param($Request)
+            $script:falseRejectRequests.Add($Request)
+            if (@($Request.arguments) -contains "-p") {
+                return @("build")
+            }
+            return @("app:assembleDebug")
+        } `
+        -ProcessInvoker {
+            [pscustomobject]@{ exitCode = 0; timedOut = $false; cancelled = $false; displayCommand = "fake gradle" }
+        }
+    Assert-Equal "CLEAN" $falseRejectResult.state "Included buildin oma tehtävä hylättiin pääbuildin listan perusteella."
+    Assert-Equal 2 $falseRejectContext.taskListInvocationCount "False reject -tapaus ei listannut molempia buildeja."
+    Assert-Equal 2 $falseRejectRequests.Count "False reject -tapauksen capability-pyynnöt eivät olleet buildikohtaisia."
+
     $cacheManifest = New-Manifest `
         -ProjectId "com.example.cache" `
         -Modules @(
@@ -376,6 +468,31 @@ includeBuild("build-logic")
     Assert-True ($executionRequests[1].arguments -notcontains ":app:sharedCheck") "Yhteinen cache käynnisti saman tehtävän uudelleen test-vaiheessa."
     Assert-True ($executionRequests[1].arguments -contains ":app:testDebugUnitTest") "Testitehtävä ei ollut erillinen wrapper-argumentti."
     Assert-Equal ([TimeSpan]::FromMinutes(20)) $executionRequests[0].timeout "Build-oletusaikaraja ei ollut 20 min."
+
+    $failedDiscoveryContext = New-AndroidCheckExecutionContext
+    $failedDiscoveryCalls = 0
+    $failedBuildResult = Invoke-AndroidManifestPhase `
+        -ProjectRoot $cacheRoot `
+        -Phase "build" `
+        -ExecutionContext $failedDiscoveryContext `
+        -TaskListProvider {
+            $script:failedDiscoveryCalls++
+            throw "simulated discovery failure"
+        } `
+        -ProcessInvoker { throw "Epäonnistuneen discoveryn jälkeen Gradlea ei saa ajaa." }
+    $failedTestResult = Invoke-AndroidManifestPhase `
+        -ProjectRoot $cacheRoot `
+        -Phase "test" `
+        -ExecutionContext $failedDiscoveryContext `
+        -TaskListProvider {
+            $script:failedDiscoveryCalls++
+            throw "discovery must be memoized"
+        } `
+        -ProcessInvoker { throw "Memoisoidun discoveryn jälkeen Gradlea ei saa ajaa." }
+    Assert-Equal "TASK_UNAVAILABLE" $failedBuildResult.reasonCode "Ensimmäinen discovery-virhe sai väärän syykoodin."
+    Assert-Equal "TASK_UNAVAILABLE" $failedTestResult.reasonCode "Memoisoitu discovery-virhe ei säilynyt seuraavassa näkymässä."
+    Assert-Equal 1 $failedDiscoveryCalls "Epäonnistunut capability-listaus käynnistettiin uudelleen samalle buildille."
+    Assert-Equal 1 $failedDiscoveryContext.taskListInvocationCount "Epäonnistunutta buildikohtaista capability-listausta ei memoisoitu."
 
     Import-Module (Join-Path $repoRoot "tools\AndroidProjectChecks.psm1") -Force
     $publicBuildPlan = Invoke-AndroidProjectCheck -Command "build-check" -Root $cornersClone -PlanOnly 6>&1 | Out-String

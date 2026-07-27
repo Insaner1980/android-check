@@ -101,68 +101,108 @@ function Resolve-AndroidCheckProject {
     }
 }
 
-function Remove-GradleComments {
+function ConvertTo-GradleDirectiveText {
     param([Parameter(Mandatory)][string]$Text)
 
     $builder = [Text.StringBuilder]::new()
-    $quote = [char]0
-    $escaped = $false
-    $lineComment = $false
-    $blockComment = $false
-    for ($index = 0; $index -lt $Text.Length; $index++) {
+    $literals = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+    $literalIndex = 0
+    $index = 0
+    while ($index -lt $Text.Length) {
         $current = $Text[$index]
         $next = if ($index + 1 -lt $Text.Length) { $Text[$index + 1] } else { [char]0 }
-        if ($lineComment) {
-            if ($current -eq "`r" -or $current -eq "`n") {
-                $lineComment = $false
-                [void]$builder.Append($current)
-            }
-            continue
-        }
-        if ($blockComment) {
-            if ($current -eq "*" -and $next -eq "/") {
-                $blockComment = $false
-                $index++
-            } elseif ($current -eq "`r" -or $current -eq "`n") {
-                [void]$builder.Append($current)
-            }
-            continue
-        }
-        if ($quote -ne [char]0) {
-            [void]$builder.Append($current)
-            if ($escaped) {
-                $escaped = $false
-            } elseif ($current -eq "\") {
-                $escaped = $true
-            } elseif ($current -eq $quote) {
-                $quote = [char]0
-            }
-            continue
-        }
+
         if ($current -eq "/" -and $next -eq "/") {
-            $lineComment = $true
-            $index++
+            $index += 2
+            while ($index -lt $Text.Length -and $Text[$index] -ne "`r" -and $Text[$index] -ne "`n") {
+                $index++
+            }
             continue
         }
         if ($current -eq "/" -and $next -eq "*") {
-            $blockComment = $true
-            $index++
+            $index += 2
+            while ($index -lt $Text.Length) {
+                if ($index + 1 -lt $Text.Length -and $Text[$index] -eq "*" -and $Text[$index + 1] -eq "/") {
+                    $index += 2
+                    break
+                }
+                if ($Text[$index] -eq "`r" -or $Text[$index] -eq "`n") {
+                    [void]$builder.Append($Text[$index])
+                }
+                $index++
+            }
             continue
         }
+
         if ($current -eq "'" -or $current -eq '"') {
+            $isTripleQuoted = $current -eq '"' -and
+                $index + 2 -lt $Text.Length -and
+                $Text[$index + 1] -eq '"' -and
+                $Text[$index + 2] -eq '"'
+            $delimiterLength = if ($isTripleQuoted) { 3 } else { 1 }
             $quote = $current
+            $literalBuilder = [Text.StringBuilder]::new()
+            $lineBreaks = [Text.StringBuilder]::new()
+            $index += $delimiterLength
+            while ($index -lt $Text.Length) {
+                if (
+                    $isTripleQuoted -and
+                    $index + 2 -lt $Text.Length -and
+                    $Text[$index] -eq '"' -and
+                    $Text[$index + 1] -eq '"' -and
+                    $Text[$index + 2] -eq '"'
+                ) {
+                    $index += 3
+                    break
+                }
+                if (-not $isTripleQuoted -and $Text[$index] -eq $quote) {
+                    $index++
+                    break
+                }
+                if (-not $isTripleQuoted -and $Text[$index] -eq "\" -and $index + 1 -lt $Text.Length) {
+                    [void]$literalBuilder.Append($Text[$index + 1])
+                    $index += 2
+                    continue
+                }
+                [void]$literalBuilder.Append($Text[$index])
+                if ($Text[$index] -eq "`r" -or $Text[$index] -eq "`n") {
+                    [void]$lineBreaks.Append($Text[$index])
+                }
+                $index++
+            }
+            $token = "__ANDROID_CHECK_LITERAL_$($literalIndex.ToString('D6'))__"
+            $literalIndex++
+            $literals[$token] = $literalBuilder.ToString()
+            [void]$builder.Append('"')
+            [void]$builder.Append($token)
+            [void]$builder.Append('"')
+            [void]$builder.Append($lineBreaks)
+            continue
         }
         [void]$builder.Append($current)
+        $index++
     }
-    $builder.ToString()
+
+    [pscustomobject][ordered]@{
+        text = $builder.ToString()
+        literals = $literals
+    }
 }
 
-function Get-QuotedGradleArguments {
-    param([Parameter(Mandatory)][string]$ArgumentText)
+function Get-GradleLiteralArguments {
+    param(
+        [Parameter(Mandatory)][string]$ArgumentText,
+        [Parameter(Mandatory)]$Literals
+    )
 
     @(
         [regex]::Matches($ArgumentText, '["''](?<value>[^"'']+)["'']') |
-            ForEach-Object { $_.Groups["value"].Value }
+            ForEach-Object {
+                $token = $_.Groups["value"].Value
+                if ($Literals.ContainsKey($token)) {
+                    $Literals[$token]
+                }
+            }
     )
 }
 
@@ -177,12 +217,13 @@ function Get-GradleSettingsModel {
     if ([string]::IsNullOrWhiteSpace($settingsPath)) {
         throw "CONFIG_INVALID/ERROR: Gradle settings file is missing."
     }
-    $content = Remove-GradleComments -Text ([IO.File]::ReadAllText($settingsPath, [Text.Encoding]::UTF8))
+    $directiveText = ConvertTo-GradleDirectiveText -Text ([IO.File]::ReadAllText($settingsPath, [Text.Encoding]::UTF8))
+    $content = $directiveText.text
     $modules = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $includedBuilds = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 
     foreach ($match in [regex]::Matches($content, '(?ms)\bincludeBuild\s*(?:\((?<args>.*?)\)|(?<args>[^\r\n;]+))')) {
-        foreach ($value in Get-QuotedGradleArguments -ArgumentText $match.Groups["args"].Value) {
+        foreach ($value in Get-GradleLiteralArguments -ArgumentText $match.Groups["args"].Value -Literals $directiveText.literals) {
             $normalized = $value.Replace("\", "/").TrimStart(".", "/")
             if (-not [string]::IsNullOrWhiteSpace($normalized)) {
                 [void]$includedBuilds.Add($normalized)
@@ -190,7 +231,7 @@ function Get-GradleSettingsModel {
         }
     }
     foreach ($match in [regex]::Matches($content, '(?ms)\binclude(?!Build)\s*(?:\((?<args>.*?)\)|(?<args>[^\r\n;]+))')) {
-        foreach ($value in Get-QuotedGradleArguments -ArgumentText $match.Groups["args"].Value) {
+        foreach ($value in Get-GradleLiteralArguments -ArgumentText $match.Groups["args"].Value -Literals $directiveText.literals) {
             if ($value -match '^(:[A-Za-z0-9_.-]+)+$') {
                 [void]$modules.Add($value)
             }
@@ -252,9 +293,8 @@ function New-AndroidCheckExecutionContext {
     param()
 
     [pscustomobject][ordered]@{
-        taskListLoaded = $false
         taskListInvocationCount = 0
-        availableTasks = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        taskCapabilitiesByBuild = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
         executedTasks = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         processResults = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
     }
@@ -354,42 +394,72 @@ function Invoke-DefaultGradleRequest {
 function Get-AvailableGradleTasks {
     param(
         [Parameter(Mandatory)][string]$ProjectRoot,
+        [Parameter(Mandatory)][string]$GradleProjectPath,
         [Parameter(Mandatory)]$ExecutionContext,
         [scriptblock]$TaskListProvider
     )
 
-    if ($ExecutionContext.taskListLoaded) {
-        return $ExecutionContext.availableTasks
+    if ($ExecutionContext.taskCapabilitiesByBuild.ContainsKey($GradleProjectPath)) {
+        $cachedCapability = $ExecutionContext.taskCapabilitiesByBuild[$GradleProjectPath]
+        if ([string]$cachedCapability.state -eq "failed") {
+            throw "TASK_UNAVAILABLE/ERROR: Gradle task capability discovery failed."
+        }
+        return $cachedCapability.availableTasks
     }
+
+    $capability = [pscustomobject][ordered]@{
+        state = "loading"
+        availableTasks = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    }
+    $ExecutionContext.taskCapabilitiesByBuild[$GradleProjectPath] = $capability
     $ExecutionContext.taskListInvocationCount = [int]$ExecutionContext.taskListInvocationCount + 1
-    $request = New-GradleRequest `
-        -ProjectRoot $ProjectRoot `
-        -Arguments @("tasks", "--all", "--console=plain") `
-        -Timeout ([TimeSpan]::FromMinutes(20))
-    $providerResult = if ($null -ne $TaskListProvider) {
-        & $TaskListProvider $request
-    } else {
-        Invoke-DefaultGradleRequest -Request $request
+    try {
+        $arguments = [Collections.Generic.List[string]]::new()
+        if ($GradleProjectPath -ne ".") {
+            $arguments.Add("-p")
+            $arguments.Add($GradleProjectPath)
+        }
+        foreach ($argument in @("tasks", "--all", "--console=plain")) {
+            $arguments.Add($argument)
+        }
+        $request = New-GradleRequest `
+            -ProjectRoot $ProjectRoot `
+            -Arguments @($arguments) `
+            -Timeout ([TimeSpan]::FromMinutes(20))
+        $providerResult = if ($null -ne $TaskListProvider) {
+            & $TaskListProvider $request
+        } else {
+            Invoke-DefaultGradleRequest -Request $request
+        }
+        if (
+            $null -ne $providerResult -and
+            $null -ne $providerResult.PSObject.Properties["exitCode"] -and
+            [int]$providerResult.exitCode -ne 0
+        ) {
+            throw "TASK_UNAVAILABLE/ERROR: Gradle task capability discovery failed."
+        }
+        $lines = if ($null -ne $providerResult -and $null -ne $providerResult.PSObject.Properties["stdout"]) {
+            @(([string]$providerResult.stdout) -split "\r?\n")
+        } else {
+            @($providerResult | ForEach-Object { [string]$_ })
+        }
+        foreach ($line in $lines) {
+            $trimmed = $line.Trim()
+            if ($trimmed -match '^(?<task>:?(?:[A-Za-z0-9_.-]+:)+[A-Za-z][A-Za-z0-9_.-]*|[A-Za-z][A-Za-z0-9_.-]*)(?:\s+-.*)?$') {
+                $taskPath = [string]$Matches.task
+                if ($taskPath.Contains(":") -and -not $taskPath.StartsWith(":", [StringComparison]::Ordinal)) {
+                    $taskPath = ":$taskPath"
+                }
+                [void]$capability.availableTasks.Add($taskPath)
+            }
+        }
+        $capability.state = "loaded"
+        return $capability.availableTasks
     }
-    if (
-        $null -ne $providerResult.PSObject.Properties["exitCode"] -and
-        [int]$providerResult.exitCode -ne 0
-    ) {
+    catch {
+        $capability.state = "failed"
         throw "TASK_UNAVAILABLE/ERROR: Gradle task capability discovery failed."
     }
-    $lines = if ($null -ne $providerResult.PSObject.Properties["stdout"]) {
-        @(([string]$providerResult.stdout) -split "\r?\n")
-    } else {
-        @($providerResult | ForEach-Object { [string]$_ })
-    }
-    foreach ($line in $lines) {
-        $trimmed = $line.Trim()
-        if ($trimmed -match '^(?<task>(?::[A-Za-z0-9_.-]+)+|[A-Za-z][A-Za-z0-9_.-]*)(?:\s+-.*)?$') {
-            [void]$ExecutionContext.availableTasks.Add($Matches.task)
-        }
-    }
-    $ExecutionContext.taskListLoaded = $true
-    return $ExecutionContext.availableTasks
 }
 
 function Get-AndroidManifestPhasePlan {
@@ -467,17 +537,18 @@ function Invoke-AndroidManifestPhase {
     }
 
     $derivedTasks = @($plan.tasks | Where-Object availability -eq "derived")
-    if ($derivedTasks.Count -gt 0) {
+    foreach ($buildGroup in @($derivedTasks | Group-Object gradleProjectPath)) {
         try {
             $availableTasks = Get-AvailableGradleTasks `
                 -ProjectRoot $plan.projectRoot `
+                -GradleProjectPath $buildGroup.Name `
                 -ExecutionContext $ExecutionContext `
                 -TaskListProvider $TaskListProvider
         }
         catch {
             return New-ManifestEngineError -ProjectId $plan.projectId -ReasonCode "TASK_UNAVAILABLE" -Summary "Gradle task capability discovery failed." -Required $plan.required -Phase $Phase
         }
-        $missingTasks = @($derivedTasks | Where-Object { -not $availableTasks.Contains([string]$_.path) })
+        $missingTasks = @($buildGroup.Group | Where-Object { -not $availableTasks.Contains([string]$_.path) })
         if ($missingTasks.Count -gt 0) {
             if ($plan.required) {
                 return New-ManifestEngineError -ProjectId $plan.projectId -ReasonCode "TASK_UNAVAILABLE" -Summary "A required Gradle task is unavailable." -Phase $Phase

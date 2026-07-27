@@ -45,9 +45,12 @@ komennon Android-checkin yhteiselle entrypointille.
 - Moduuleja verrataan `settings.gradle(.kts)`-includeihin. Included buildit
   käsitellään erillisinä `-p <polku>` -Gradle-projekteina. Drift on
   `SCOPE_DRIFT/ERROR`.
-- `derived`-tehtävät vaativat saman ajokontekstin yhden
-  `gradlew tasks --all` -kyvykkyyslistauksen. Puuttuva vaadittu tehtävä on
-  `TASK_UNAVAILABLE/ERROR`; puuttuva valinnainen vaihe on `NOT_APPLICABLE`.
+- `derived`-tehtävät vaativat build-kohtaisen
+  `gradlew tasks --all` -kyvykkyyslistauksen. Pääbuild ja jokainen included
+  build listataan oikealla `-p`-polulla enintään kerran samassa
+  ajokontekstissa; myös epäonnistunut listaus memoisoidaan. Puuttuva vaadittu
+  tehtävä on `TASK_UNAVAILABLE/ERROR`; puuttuva valinnainen vaihe on
+  `NOT_APPLICABLE`.
 - `bc -PlanOnly` ja `tc -PlanOnly` näyttävät projectId:n, moduulit,
   deduplikoidut tehtävät, capability-tarpeen, työkalut, ulkoiset yhteydet ja
   raporttipolut käynnistämättä Gradlea.

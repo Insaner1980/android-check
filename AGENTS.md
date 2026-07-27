@@ -63,8 +63,10 @@ regressiotesti ajaa myös kaikki kymmenen ylläpidon kohdeworktreetä.
    Projektin identiteetti on manifestin vakaa `projectId`, ei hakemiston nimi.
 2. Vertaa manifestin moduuleja `settings.gradle(.kts)`-includeihin ja
    included build -määrittelyihin. `SCOPE_DRIFT/ERROR` estää ajon.
-   Manifestissa `derived`-merkityt tehtävät hyväksytään vasta kerran per
-   ajokonteksti tehtävän `tasks --all` -kyvykkyyslistauksen jälkeen.
+   Manifestissa `derived`-merkityt tehtävät hyväksytään vasta build-kohtaisen
+   `tasks --all` -kyvykkyyslistauksen jälkeen. Pääbuild ja jokainen included
+   build listataan enintään kerran samassa ajokontekstissa; myös epäonnistunut
+   listaus memoisoidaan.
 3. Hanki projektikohtainen ajolukko ja kirjoita vain aktiivisen ajon
    `reports/.staging/<runId>/`-hakemistoon.
 4. Aja ulkoiset työkalut `Invoke-ControlledProcess`-rajapinnan kautta ja
