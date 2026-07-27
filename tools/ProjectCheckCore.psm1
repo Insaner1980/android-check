@@ -4,6 +4,7 @@ Set-StrictMode -Version Latest
 
 $coreModules = @(
     "core\ProjectCheckResult.psm1"
+    "core\ControlledProcess.psm1"
 )
 
 foreach ($relativeModulePath in $coreModules) {
@@ -14,4 +15,6 @@ Export-ModuleMember -Function @(
     "Assert-ProjectCheckResult"
     "New-ProjectCheckResult"
     "Get-ProjectCheckAggregate"
+    "Get-ProjectCheckTimeout"
+    "Invoke-ControlledProcess"
 )

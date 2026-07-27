@@ -48,6 +48,45 @@ function Assert-Throws {
     throw "$Message Poikkeusta ei syntynyt."
 }
 
+function New-TestDirectory {
+    param([Parameter(Mandatory)][string]$Name)
+
+    $path = Join-Path ([System.IO.Path]::GetTempPath()) "$Name-$([guid]::NewGuid().ToString('N'))"
+    New-Item -ItemType Directory -Path $path -Force | Out-Null
+    return $path
+}
+
+function Remove-TestDirectory {
+    param([Parameter(Mandatory)][string]$Path)
+
+    if (-not (Test-Path -LiteralPath $Path)) {
+        return
+    }
+
+    $tempRoot = [System.IO.Path]::GetFullPath([System.IO.Path]::GetTempPath())
+    $resolvedPath = (Resolve-Path -LiteralPath $Path).Path
+    if (-not $resolvedPath.StartsWith($tempRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Testihakemisto ei ole väliaikaishakemiston alla: $resolvedPath"
+    }
+    Remove-Item -LiteralPath $resolvedPath -Recurse -Force
+}
+
+function Assert-ProcessGone {
+    param(
+        [Parameter(Mandatory)][int]$Id,
+        [Parameter(Mandatory)][string]$Message
+    )
+
+    for ($attempt = 0; $attempt -lt 40; $attempt++) {
+        if ($null -eq (Get-Process -Id $Id -ErrorAction SilentlyContinue)) {
+            return
+        }
+        Start-Sleep -Milliseconds 50
+    }
+
+    throw $Message
+}
+
 function New-LiteralPhaseResult {
     param(
         [Parameter(Mandatory)][string]$State,
@@ -127,5 +166,145 @@ Assert-Equal "CLEAN" $cleanAggregate.state "Valinnainen ei-soveltuva vaihe esti 
 
 $notApplicableAggregate = Get-ProjectCheckAggregate -Results @($optionalNotApplicable)
 Assert-Equal "NOT_APPLICABLE" $notApplicableAggregate.state "Pelkkä ei-soveltuva vaihe ei tuottanut NOT_APPLICABLE-aggregaattia."
+
+# Rikkoontuminen: oletusaikarajat poikkeavat sovituista tarkistustyypeistä.
+Assert-Equal 120 (Get-ProjectCheckTimeout -CheckType "Resolver").TotalSeconds "Resolver-aikaraja on väärä."
+Assert-Equal 1200 (Get-ProjectCheckTimeout -CheckType "Gradle").TotalSeconds "Gradle-aikaraja on väärä."
+Assert-Equal 900 (Get-ProjectCheckTimeout -CheckType "StaticAnalysis").TotalSeconds "Staattisen analyysin aikaraja on väärä."
+Assert-Equal 2700 (Get-ProjectCheckTimeout -CheckType "Owasp").TotalSeconds "OWASP-aikaraja on väärä."
+Assert-Equal 1800 (Get-ProjectCheckTimeout -CheckType "Sonar").TotalSeconds "Sonar-aikaraja on väärä."
+Assert-Equal 7200 (Get-ProjectCheckTimeout -CheckType "DeepSec").TotalSeconds "DeepSec-aikaraja on väärä."
+
+$processTestRoot = New-TestDirectory -Name "project-check-process"
+$pwshPath = (Get-Process -Id $PID).Path
+try {
+    $echoScript = Join-Path $processTestRoot "echo.ps1"
+    Set-Content -LiteralPath $echoScript -Encoding utf8 -Value @'
+param([string]$Value)
+[Console]::Out.Write($Value)
+'@
+
+    # Rikkoontuminen: välilyöntejä sisältävä argumentti jakautuu useaksi argumentiksi.
+    $spaceResult = Invoke-ControlledProcess `
+        -FilePath $pwshPath `
+        -Arguments @("-NoProfile", "-File", $echoScript, "yksi argumentti") `
+        -Timeout (New-TimeSpan -Seconds 10)
+    Assert-Equal "yksi argumentti" $spaceResult.stdout "Välilyöntejä sisältävä argumentti ei säilynyt yhtenä."
+    Assert-Equal 0 $spaceResult.exitCode "Argumenttitesti ei onnistunut."
+
+    $streamsScript = Join-Path $processTestRoot "streams.ps1"
+    Set-Content -LiteralPath $streamsScript -Encoding utf8 -Value @'
+[Console]::Out.Write("vain-stdout")
+[Console]::Error.Write("vain-stderr")
+'@
+
+    # Rikkoontuminen: stdout ja stderr yhdistyvät samaan merkkijonoon.
+    $streamsResult = Invoke-ControlledProcess `
+        -FilePath $pwshPath `
+        -Arguments @("-NoProfile", "-File", $streamsScript) `
+        -Timeout (New-TimeSpan -Seconds 10)
+    Assert-Equal "vain-stdout" $streamsResult.stdout "stdout ei pysynyt erillään."
+    Assert-Equal "vain-stderr" $streamsResult.stderr "stderr ei pysynyt erillään."
+
+    $environmentScript = Join-Path $processTestRoot "environment.ps1"
+    Set-Content -LiteralPath $environmentScript -Encoding utf8 -Value @'
+param([string]$Name)
+[Console]::Out.Write([Environment]::GetEnvironmentVariable($Name, "Process"))
+'@
+    $environmentName = "PROJECT_CHECK_CHILD_ONLY_$([guid]::NewGuid().ToString('N'))"
+    [Environment]::SetEnvironmentVariable($environmentName, "caller-value", "Process")
+    try {
+        # Rikkoontuminen: lapsen ympäristöylikirjoitus vuotaa kutsuvan prosessin ympäristöön.
+        $environmentResult = Invoke-ControlledProcess `
+            -FilePath $pwshPath `
+            -Arguments @("-NoProfile", "-File", $environmentScript, $environmentName) `
+            -Environment @{ $environmentName = "child-value" } `
+            -Timeout (New-TimeSpan -Seconds 10)
+        Assert-Equal "child-value" $environmentResult.stdout "Ympäristöylikirjoitus ei näkynyt lapselle."
+        Assert-Equal "caller-value" ([Environment]::GetEnvironmentVariable($environmentName, "Process")) "Ympäristöylikirjoitus vuoti kutsujalle."
+    }
+    finally {
+        [Environment]::SetEnvironmentVariable($environmentName, $null, "Process")
+    }
+
+    $childScript = Join-Path $processTestRoot "child.ps1"
+    Set-Content -LiteralPath $childScript -Encoding utf8 -Value @'
+param([string]$PidPath)
+Set-Content -LiteralPath $PidPath -Encoding ascii -Value $PID
+Start-Sleep -Seconds 30
+'@
+    $parentScript = Join-Path $processTestRoot "parent.ps1"
+    Set-Content -LiteralPath $parentScript -Encoding utf8 -Value @'
+param(
+    [string]$PwshPath,
+    [string]$ChildScript,
+    [string]$PidPath
+)
+$startInfo = [System.Diagnostics.ProcessStartInfo]::new()
+$startInfo.FileName = $PwshPath
+$startInfo.UseShellExecute = $false
+[void]$startInfo.ArgumentList.Add("-NoProfile")
+[void]$startInfo.ArgumentList.Add("-File")
+[void]$startInfo.ArgumentList.Add($ChildScript)
+[void]$startInfo.ArgumentList.Add($PidPath)
+[void][System.Diagnostics.Process]::Start($startInfo)
+Start-Sleep -Seconds 30
+'@
+
+    # Rikkoontuminen: timeout tappaa vain suoran lapsen ja jättää jälkeläisen eloon.
+    $timeoutPidPath = Join-Path $processTestRoot "timeout-child.pid"
+    $timeoutResult = Invoke-ControlledProcess `
+        -FilePath $pwshPath `
+        -Arguments @("-NoProfile", "-File", $parentScript, $pwshPath, $childScript, $timeoutPidPath) `
+        -Timeout (New-TimeSpan -Seconds 2)
+    Assert-True $timeoutResult.timedOut "Prosessia ei merkitty aikakatkaistuksi."
+    Assert-True $timeoutResult.terminationVerified "Aikakatkaisun päättymistä ei varmistettu."
+    Assert-True (Test-Path -LiteralPath $timeoutPidPath) "Jälkeläisen PID-tiedostoa ei syntynyt."
+    Assert-ProcessGone -Id ([int](Get-Content -Raw -LiteralPath $timeoutPidPath)) -Message "Aikakatkaisu jätti jälkeläisprosessin eloon."
+
+    # Rikkoontuminen: peruutus tappaa vain suoran lapsen ja jättää jälkeläisen eloon.
+    $cancelPidPath = Join-Path $processTestRoot "cancel-child.pid"
+    $cancellation = [System.Threading.CancellationTokenSource]::new()
+    try {
+        $cancellation.CancelAfter(2000)
+        $cancelResult = Invoke-ControlledProcess `
+            -FilePath $pwshPath `
+            -Arguments @("-NoProfile", "-File", $parentScript, $pwshPath, $childScript, $cancelPidPath) `
+            -Timeout (New-TimeSpan -Seconds 10) `
+            -CancellationToken $cancellation.Token
+        Assert-True $cancelResult.cancelled "Prosessia ei merkitty peruutetuksi."
+        Assert-True $cancelResult.terminationVerified "Peruutuksen päättymistä ei varmistettu."
+        Assert-True (Test-Path -LiteralPath $cancelPidPath) "Peruutetun jälkeläisen PID-tiedostoa ei syntynyt."
+        Assert-ProcessGone -Id ([int](Get-Content -Raw -LiteralPath $cancelPidPath)) -Message "Peruutus jätti jälkeläisprosessin eloon."
+    }
+    finally {
+        $cancellation.Dispose()
+    }
+
+    $secretScript = Join-Path $processTestRoot "secret.ps1"
+    Set-Content -LiteralPath $secretScript -Encoding utf8 -Value @'
+param([string]$Secret)
+[Console]::Out.Write("stdout=$Secret")
+[Console]::Error.Write("stderr=$Secret")
+exit 9
+'@
+    $secret = "salaisuus-$([guid]::NewGuid().ToString('N'))"
+
+    # Rikkoontuminen: peitettävä salaisuus näkyy komennossa, tulosteessa tai virheyhteenvedossa.
+    $secretResult = Invoke-ControlledProcess `
+        -FilePath $pwshPath `
+        -Arguments @("-NoProfile", "-File", $secretScript, $secret) `
+        -Secrets @($secret) `
+        -Timeout (New-TimeSpan -Seconds 10)
+    $serializedSecretResult = $secretResult | ConvertTo-Json -Depth 8
+    Assert-True (-not $serializedSecretResult.Contains($secret, [System.StringComparison]::Ordinal)) "Salaisuus vuoti palautettuun prosessimetatietoon."
+    Assert-True $secretResult.displayCommand.Contains("<REDACTED>", [System.StringComparison]::Ordinal) "Näyttökomento ei osoita peitettyä arvoa."
+    Assert-True $secretResult.stdout.Contains("<REDACTED>", [System.StringComparison]::Ordinal) "stdout-salaisuutta ei peitetty."
+    Assert-True $secretResult.stderr.Contains("<REDACTED>", [System.StringComparison]::Ordinal) "stderr-salaisuutta ei peitetty."
+    Assert-True $secretResult.errorSummary.Contains("<REDACTED>", [System.StringComparison]::Ordinal) "Virheyhteenvedon salaisuutta ei peitetty."
+}
+finally {
+    Remove-TestDirectory -Path $processTestRoot
+}
 
 Write-Output "ProjectCheckCore.Tests.ps1 OK"
