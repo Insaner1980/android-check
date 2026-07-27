@@ -18,7 +18,8 @@ ydinlogiikkaa ei kopioida kuluttajiin.
 - `tools/core/ControlledProcess.psm1` omistaa kaikki uudet ulkoisten
   prosessien ajot, aikarajat, peruutukset ja lokitettavien arvojen peiton.
 - `tools/core/RunLifecycle.psm1` omistaa projektikohtaisen ajolukon,
-  staging-alueen sekä atomisen raporttijulkaisun.
+  staging-alueen, atomisen raporttijulkaisun sekä kestävän
+  `.publication-journal.json`-palautuksen.
 - `tools/core/ProjectCheckConfiguration.psm1` omistaa deklaratiivisten
   JSON-asetusten, työkalulukon, projektimanifestin ja poikkeusten
   lataamisen ja validoinnin.
@@ -37,9 +38,11 @@ tehtävissä koostemoduulin kautta.
 3. Aja ulkoiset työkalut `Invoke-ControlledProcess`-rajapinnan kautta ja
    tuota rakenteiset vaihekohtaiset tulokset.
 4. Validoi artefaktien muoto, tuoreus, työkaluversio ja kattavuus.
-5. Julkaise valmis ajo `reports/runs/<runId>/`-hakemistoon, korvaa
-   yhteensopivuustiedostot atomisesti ja kirjoita `reports/latest.json`
-   viimeisenä.
+5. Kirjoita kestävä julkaisujournal ennen flat-tiedostojen atomisia
+   kohdevaihtoja. Palauta keskeneräinen julkaisu ajolukon alla seuraavan
+   ajon alussa, äläkä poista palautusbackupia epäonnistuneessa rollbackissa.
+6. Julkaise valmis ajo `reports/runs/<runId>/`-hakemistoon ja kirjoita
+   `reports/latest.json` viimeisenä.
 
 Ytimen regressiotesti on `tests/ProjectCheckCore.Tests.ps1`. Vanhan
 käyttäytymisen regressiotesti on `tests/AndroidProjectChecks.Tests.ps1`.

@@ -29,6 +29,184 @@ function Assert-PublicationNotCancelled {
     }
 }
 
+function Write-DurableAtomicTextFile {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string]$Content,
+        [Parameter(Mandatory)][string]$RunId
+    )
+
+    $temporaryPath = "$Path.tmp.$RunId"
+    $bytes = [System.Text.UTF8Encoding]::new($false).GetBytes($Content)
+    $stream = [System.IO.FileStream]::new(
+        $temporaryPath,
+        [System.IO.FileMode]::Create,
+        [System.IO.FileAccess]::Write,
+        [System.IO.FileShare]::None,
+        4096,
+        [System.IO.FileOptions]::WriteThrough
+    )
+    try {
+        $stream.Write($bytes, 0, $bytes.Length)
+        $stream.Flush($true)
+    }
+    finally {
+        $stream.Dispose()
+    }
+    [System.IO.File]::Move($temporaryPath, $Path, $true)
+}
+
+function Write-PublicationJournal {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)]$Journal
+    )
+
+    Write-DurableAtomicTextFile `
+        -Path $Path `
+        -Content ($Journal | ConvertTo-Json -Depth 20) `
+        -RunId ([string]$Journal.runId)
+}
+
+function Get-JournalProperty {
+    param(
+        [Parameter(Mandatory)]$InputObject,
+        [Parameter(Mandatory)][string]$Name
+    )
+
+    $property = $InputObject.PSObject.Properties[$Name]
+    if ($null -eq $property) {
+        throw "REPORT_INVALID: publication journal is missing '$Name'."
+    }
+    return $property.Value
+}
+
+function New-PublicationRecoveryException {
+    param(
+        [Parameter(Mandatory)]$Journal,
+        [Parameter(Mandatory)][System.Exception]$RecoveryError,
+        [string]$PrimaryErrorMessage
+    )
+
+    if ([string]::IsNullOrWhiteSpace($PrimaryErrorMessage) -and $null -ne $Journal.PSObject.Properties["originalError"]) {
+        $PrimaryErrorMessage = [string]$Journal.originalError
+    }
+    if ([string]::IsNullOrWhiteSpace($PrimaryErrorMessage)) {
+        $PrimaryErrorMessage = "PUBLICATION_INTERRUPTED: incomplete compatibility publication"
+    }
+
+    $exception = [System.IO.IOException]::new(
+        "$PrimaryErrorMessage (publication recovery pending: $($RecoveryError.Message))",
+        $RecoveryError
+    )
+    $exception.Data["primaryError"] = $PrimaryErrorMessage
+    $exception.Data["recoveryError"] = $RecoveryError.Message
+    return $exception
+}
+
+function Restore-InterruptedPublication {
+    param(
+        [Parameter(Mandatory)][string]$ProjectRoot,
+        [Parameter(Mandatory)][string]$ReportsDirectory,
+        [Parameter(Mandatory)][string]$JournalPath,
+        [string]$PrimaryErrorMessage
+    )
+
+    if (-not (Test-Path -LiteralPath $JournalPath -PathType Leaf)) {
+        return
+    }
+
+    $journal = $null
+    try {
+        $journal = Get-Content -Raw -LiteralPath $JournalPath -Encoding utf8 | ConvertFrom-Json -Depth 20 -ErrorAction Stop
+        if ([int](Get-JournalProperty -InputObject $journal -Name "schemaVersion") -ne 1) {
+            throw "REPORT_INVALID: unsupported publication journal schemaVersion."
+        }
+        $runId = [string](Get-JournalProperty -InputObject $journal -Name "runId")
+        if ([string]::IsNullOrWhiteSpace($runId)) {
+            throw "REPORT_INVALID: publication journal runId is empty."
+        }
+        $records = @((Get-JournalProperty -InputObject $journal -Name "records"))
+
+        $latestRunId = $null
+        $latestPath = Join-Path $ReportsDirectory "latest.json"
+        if (Test-Path -LiteralPath $latestPath -PathType Leaf) {
+            try {
+                $latestRunId = [string]((Get-Content -Raw -LiteralPath $latestPath -Encoding utf8 | ConvertFrom-Json -ErrorAction Stop).runId)
+            }
+            catch {
+                $latestRunId = $null
+            }
+        }
+        $publicationCommitted = $latestRunId -ceq $runId
+
+        foreach ($record in $records) {
+            $destination = Resolve-ContainedPath `
+                -Root $ProjectRoot `
+                -RelativePath ([string](Get-JournalProperty -InputObject $record -Name "destination")) `
+                -ReasonCode "REPORT_INVALID"
+            $temporary = Resolve-ContainedPath `
+                -Root $ProjectRoot `
+                -RelativePath ([string](Get-JournalProperty -InputObject $record -Name "temporary")) `
+                -ReasonCode "REPORT_INVALID"
+            $backup = Resolve-ContainedPath `
+                -Root $ProjectRoot `
+                -RelativePath ([string](Get-JournalProperty -InputObject $record -Name "backup")) `
+                -ReasonCode "REPORT_INVALID"
+            $rollbackDiscard = "$backup.rollback-discard"
+            if ((Split-Path -Parent $destination) -ne $ReportsDirectory) {
+                throw "REPORT_INVALID: publication journal destination is not a flat report."
+            }
+
+            $restored = $null -ne $record.PSObject.Properties["restored"] -and [bool]$record.restored
+            if (-not $publicationCommitted -and -not $restored) {
+                $hadOriginal = [bool](Get-JournalProperty -InputObject $record -Name "hadOriginal")
+                if ($hadOriginal) {
+                    if ([System.IO.File]::Exists($backup)) {
+                        if ([System.IO.File]::Exists($destination)) {
+                            [System.IO.File]::Replace($backup, $destination, $rollbackDiscard, $true)
+                        } else {
+                            [System.IO.File]::Move($backup, $destination)
+                        }
+                    } elseif (-not [System.IO.File]::Exists($destination)) {
+                        throw "REPORT_MISSING: publication recovery has neither the prior flat nor its backup."
+                    }
+                } elseif ([System.IO.File]::Exists($destination)) {
+                    [System.IO.File]::Delete($destination)
+                }
+
+                if ($null -eq $record.PSObject.Properties["restored"]) {
+                    Add-Member -InputObject $record -NotePropertyName "restored" -NotePropertyValue $true
+                } else {
+                    $record.restored = $true
+                }
+                Write-PublicationJournal -Path $JournalPath -Journal $journal
+            }
+
+            if ([System.IO.File]::Exists($temporary)) {
+                [System.IO.File]::Delete($temporary)
+            }
+            if ($publicationCommitted -and [System.IO.File]::Exists($backup)) {
+                [System.IO.File]::Delete($backup)
+            }
+            if ([System.IO.File]::Exists($rollbackDiscard)) {
+                [System.IO.File]::Delete($rollbackDiscard)
+            }
+        }
+
+        [System.IO.File]::Delete($JournalPath)
+    }
+    catch {
+        if ($null -eq $journal) {
+            $journal = [pscustomobject]@{}
+        }
+        throw (New-PublicationRecoveryException `
+            -Journal $journal `
+            -RecoveryError $_.Exception `
+            -PrimaryErrorMessage $PrimaryErrorMessage)
+    }
+}
+
 function Enter-ProjectCheckRun {
     [CmdletBinding()]
     param(
@@ -55,6 +233,12 @@ function Enter-ProjectCheckRun {
     }
 
     try {
+        $publicationJournalPath = Join-Path $reportsDirectory ".publication-journal.json"
+        Restore-InterruptedPublication `
+            -ProjectRoot $resolvedProjectRoot `
+            -ReportsDirectory $reportsDirectory `
+            -JournalPath $publicationJournalPath
+
         $runId = "{0}-{1}" -f [datetime]::UtcNow.ToString("yyyyMMddTHHmmssfffZ"), [guid]::NewGuid().ToString("N")
         New-Item -ItemType Directory -Path $stagingRoot -Force | Out-Null
         New-Item -ItemType Directory -Path $runsDirectory -Force | Out-Null
@@ -79,6 +263,7 @@ function Enter-ProjectCheckRun {
             stagingDirectory = $stagingDirectory
             runsDirectory = $runsDirectory
             latestPath = Join-Path $reportsDirectory "latest.json"
+            publicationJournalPath = $publicationJournalPath
             lockPath = $lockPath
             lockStream = $lockStream
             lockReleased = $false
@@ -233,7 +418,7 @@ function Publish-ProjectCheckRun {
     )
 
     $compatibilityRecords = [System.Collections.Generic.List[object]]::new()
-    $published = $false
+    $journalDocument = $null
     try {
         Assert-PublicationNotCancelled -CancellationToken $CancellationToken
         if ([int]$Manifest.schemaVersion -ne 1) {
@@ -290,22 +475,44 @@ function Publish-ProjectCheckRun {
             $temporaryPath = "$($record.compatibilityPath).tmp.$($Context.runId)"
             $backupPath = "$($record.compatibilityPath).backup.$($Context.runId)"
             [System.IO.File]::Copy($sourcePath, $temporaryPath, $true)
+            $journalRecord = [pscustomobject][ordered]@{
+                destination = [System.IO.Path]::GetRelativePath($Context.projectRoot, $record.compatibilityPath).Replace("\", "/")
+                temporary = [System.IO.Path]::GetRelativePath($Context.projectRoot, $temporaryPath).Replace("\", "/")
+                backup = [System.IO.Path]::GetRelativePath($Context.projectRoot, $backupPath).Replace("\", "/")
+                hadOriginal = [System.IO.File]::Exists($record.compatibilityPath)
+                replaced = $false
+                restored = $false
+            }
             $compatibilityRecords.Add([pscustomobject]@{
                 destination = $record.compatibilityPath
                 temporary = $temporaryPath
                 backup = $backupPath
-                hadOriginal = [System.IO.File]::Exists($record.compatibilityPath)
+                hadOriginal = $journalRecord.hadOriginal
                 replaced = $false
+                journalRecord = $journalRecord
             })
+        }
+
+        if ($compatibilityRecords.Count -gt 0) {
+            $journalDocument = [pscustomobject][ordered]@{
+                schemaVersion = 1
+                runId = $Context.runId
+                originalError = ""
+                records = @($compatibilityRecords | ForEach-Object { $_.journalRecord })
+            }
+            Write-PublicationJournal -Path $Context.publicationJournalPath -Journal $journalDocument
         }
 
         foreach ($record in $compatibilityRecords) {
             Assert-PublicationNotCancelled -CancellationToken $CancellationToken
             if ($record.hadOriginal) {
-                [System.IO.File]::Move($record.destination, $record.backup, $true)
+                [System.IO.File]::Replace($record.temporary, $record.destination, $record.backup, $true)
+            } else {
+                [System.IO.File]::Move($record.temporary, $record.destination)
             }
-            [System.IO.File]::Move($record.temporary, $record.destination, $true)
             $record.replaced = $true
+            $record.journalRecord.replaced = $true
+            Write-PublicationJournal -Path $Context.publicationJournalPath -Journal $journalDocument
         }
 
         Assert-PublicationNotCancelled -CancellationToken $CancellationToken
@@ -316,11 +523,17 @@ function Publish-ProjectCheckRun {
             publishedAt = [datetimeoffset]::UtcNow
         }
         Write-AtomicTextFile -Path $Context.latestPath -Content ($latest | ConvertTo-Json) -RunId $Context.runId
-        $published = $true
 
-        foreach ($record in $compatibilityRecords) {
-            if ([System.IO.File]::Exists($record.backup)) {
-                [System.IO.File]::Delete($record.backup)
+        if ($null -ne $journalDocument) {
+            try {
+                Restore-InterruptedPublication `
+                    -ProjectRoot $Context.projectRoot `
+                    -ReportsDirectory $Context.reportsDirectory `
+                    -JournalPath $Context.publicationJournalPath
+            }
+            catch {
+                # Julkaisu on jo commitattu latest-osoittimella. Journalin
+                # säilyttäminen antaa seuraavan ajon viimeistellä siivouksen.
             }
         }
 
@@ -332,31 +545,51 @@ function Publish-ProjectCheckRun {
         }
     }
     catch {
-        for ($index = $compatibilityRecords.Count - 1; $index -ge 0; $index--) {
-            $record = $compatibilityRecords[$index]
-            if ($record.replaced -and [System.IO.File]::Exists($record.destination)) {
-                [System.IO.File]::Delete($record.destination)
+        $publicationError = $_.Exception
+        $recoveryError = $null
+        if ($null -ne $journalDocument) {
+            $journalDocument.originalError = $publicationError.Message
+            try {
+                Write-PublicationJournal -Path $Context.publicationJournalPath -Journal $journalDocument
             }
-            if ($record.hadOriginal -and [System.IO.File]::Exists($record.backup)) {
-                [System.IO.File]::Move($record.backup, $record.destination, $true)
+            catch {
+                $publicationError.Data["journalWriteError"] = $_.Exception.Message
             }
-            if ([System.IO.File]::Exists($record.temporary)) {
-                [System.IO.File]::Delete($record.temporary)
+            try {
+                Restore-InterruptedPublication `
+                    -ProjectRoot $Context.projectRoot `
+                    -ReportsDirectory $Context.reportsDirectory `
+                    -JournalPath $Context.publicationJournalPath `
+                    -PrimaryErrorMessage $publicationError.Message
             }
-        }
-        Remove-CurrentStagingDirectory -Context $Context
-        throw
-    }
-    finally {
-        if (-not $published) {
+            catch {
+                $recoveryError = $_.Exception
+            }
+        } else {
             foreach ($record in $compatibilityRecords) {
-                foreach ($temporaryFile in @($record.temporary, $record.backup)) {
-                    if ([System.IO.File]::Exists($temporaryFile)) {
-                        [System.IO.File]::Delete($temporaryFile)
+                if ([System.IO.File]::Exists($record.temporary)) {
+                    try {
+                        [System.IO.File]::Delete($record.temporary)
+                    }
+                    catch {
+                        $publicationError.Data["temporaryCleanupError"] = $_.Exception.Message
                     }
                 }
             }
         }
+
+        try {
+            Remove-CurrentStagingDirectory -Context $Context
+        }
+        catch {
+            $publicationError.Data["stagingCleanupError"] = $_.Exception.Message
+        }
+        if ($null -ne $recoveryError) {
+            throw $recoveryError
+        }
+        throw $publicationError
+    }
+    finally {
         Stop-ProjectCheckRun -Context $Context
     }
 }

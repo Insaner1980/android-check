@@ -488,6 +488,207 @@ finally {
     Remove-TestDirectory -Path $lifecycleRoot
 }
 
+$atomicPublicationRoot = New-TestDirectory -Name "project-check-atomic-publication"
+try {
+    New-Item -ItemType Directory -Path (Join-Path $atomicPublicationRoot "reports") -Force | Out-Null
+    $atomicTarget = Join-Path $atomicPublicationRoot "reports\lint.txt"
+    Set-Content -LiteralPath $atomicTarget -Encoding utf8 -NoNewline -Value "vanha-atominen-raportti"
+
+    $atomicRun = Enter-ProjectCheckRun -ProjectRoot $atomicPublicationRoot
+    Set-Content -LiteralPath (Join-Path $atomicRun.stagingDirectory "first.json") -Encoding utf8 -NoNewline -Value '{"findingCount":0}'
+    $largeArtifactPath = Join-Path $atomicRun.stagingDirectory "large.txt"
+    $largeArtifactStream = [System.IO.File]::Open($largeArtifactPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+    try {
+        $largeArtifactStream.SetLength(128MB)
+    }
+    finally {
+        $largeArtifactStream.Dispose()
+    }
+
+    $atomicManifest = [pscustomobject]@{
+        schemaVersion = 1
+        runId = $atomicRun.runId
+        artifacts = @(
+            [pscustomobject]@{
+                path = "first.json"
+                required = $true
+                format = "json"
+                generatedAt = [datetimeoffset]::UtcNow
+                toolVersion = "1.2.3"
+                expectedToolVersion = "1.2.3"
+                coverage = @(":app/debug/main")
+                expectedCoverage = @(":app/debug/main")
+                compatibilityPath = "reports/lint.txt"
+            },
+            [pscustomobject]@{
+                path = "large.txt"
+                required = $true
+                format = "text"
+                generatedAt = [datetimeoffset]::UtcNow
+                toolVersion = "1.2.3"
+                expectedToolVersion = "1.2.3"
+                coverage = @(":app/debug/main")
+                expectedCoverage = @(":app/debug/main")
+                compatibilityPath = "reports/large.txt"
+            }
+        )
+    }
+
+    $atomicObserverScript = Join-Path $atomicPublicationRoot "observe-atomic-target.ps1"
+    Set-Content -LiteralPath $atomicObserverScript -Encoding utf8 -Value @'
+param(
+    [string]$Target,
+    [string]$Temporary,
+    [string]$ReadyPath,
+    [string]$StopPath,
+    [string]$ResultPath
+)
+
+[System.IO.File]::WriteAllText($ReadyPath, "ready")
+while (-not [System.IO.File]::Exists($Temporary)) {
+    if ([System.IO.File]::Exists($StopPath)) {
+        [System.IO.File]::WriteAllText($ResultPath, "TEMP_NOT_OBSERVED")
+        exit 2
+    }
+    [System.Threading.Thread]::Sleep(1)
+}
+
+$temporaryLock = [System.IO.File]::Open(
+    $Temporary,
+    [System.IO.FileMode]::Open,
+    [System.IO.FileAccess]::Read,
+    [System.IO.FileShare]::Read
+)
+try {
+    $missingObserved = $false
+    while (-not [System.IO.File]::Exists($StopPath)) {
+        if (-not [System.IO.File]::Exists($Target)) {
+            $missingObserved = $true
+        }
+        [System.Threading.Thread]::Yield() | Out-Null
+    }
+    $result = if ($missingObserved) { "MISSING_OBSERVED" } else { "PRESENT_ONLY" }
+    [System.IO.File]::WriteAllText($ResultPath, $result)
+}
+finally {
+    $temporaryLock.Dispose()
+}
+'@
+    $atomicTemporary = "$atomicTarget.tmp.$($atomicRun.runId)"
+    $atomicReadyPath = Join-Path $atomicPublicationRoot "observer.ready"
+    $atomicStopPath = Join-Path $atomicPublicationRoot "observer.stop"
+    $atomicResultPath = Join-Path $atomicPublicationRoot "observer.result"
+    $observerStartInfo = [System.Diagnostics.ProcessStartInfo]::new()
+    $observerStartInfo.FileName = (Get-Process -Id $PID).Path
+    $observerStartInfo.UseShellExecute = $false
+    $observerStartInfo.CreateNoWindow = $true
+    foreach ($argument in @("-NoProfile", "-File", $atomicObserverScript, $atomicTarget, $atomicTemporary, $atomicReadyPath, $atomicStopPath, $atomicResultPath)) {
+        [void]$observerStartInfo.ArgumentList.Add($argument)
+    }
+    $observerProcess = [System.Diagnostics.Process]::Start($observerStartInfo)
+    for ($attempt = 0; $attempt -lt 100 -and -not (Test-Path -LiteralPath $atomicReadyPath); $attempt++) {
+        Start-Sleep -Milliseconds 20
+    }
+    Assert-True (Test-Path -LiteralPath $atomicReadyPath) "Atomisuusobserveri ei käynnistynyt."
+    $atomicPublicationError = $null
+    try {
+        Publish-ProjectCheckRun -Context $atomicRun -Manifest $atomicManifest | Out-Null
+    }
+    catch {
+        $atomicPublicationError = $_.Exception
+    }
+    finally {
+        Set-Content -LiteralPath $atomicStopPath -Encoding ascii -Value "stop"
+        if (-not $observerProcess.WaitForExit(5000)) {
+            $observerProcess.Kill($true)
+            $observerProcess.WaitForExit()
+        }
+        $observerProcess.Dispose()
+        Stop-ProjectCheckRun -Context $atomicRun
+    }
+
+    # Rikkoontuminen: vanha flat-tiedosto siirretään pois ennen uuden atomista kohdevaihtoa.
+    Assert-True ($null -ne $atomicPublicationError) "Lukittu väliaikaistiedosto ei keskeyttänyt julkaisua."
+    Assert-Equal "PRESENT_ONLY" (Get-Content -Raw -LiteralPath $atomicResultPath) "Flat-kohde oli havaittavasti poissa vaihdon aikana."
+    Assert-Equal "vanha-atominen-raportti" (Get-Content -Raw -LiteralPath $atomicTarget) "Keskeytynyt atominen vaihto muutti aiemman flat-tiedoston."
+}
+finally {
+    Remove-TestDirectory -Path $atomicPublicationRoot
+}
+
+$publicationRecoveryRoot = New-TestDirectory -Name "project-check-publication-recovery"
+try {
+    $recoveryReports = Join-Path $publicationRecoveryRoot "reports"
+    New-Item -ItemType Directory -Path $recoveryReports -Force | Out-Null
+    $recoveryTarget = Join-Path $recoveryReports "lint.txt"
+    $recoveryBackup = Join-Path $recoveryReports "lint.txt.backup.crash-run"
+    $recoveryJournal = Join-Path $recoveryReports ".publication-journal.json"
+    Set-Content -LiteralPath $recoveryTarget -Encoding utf8 -NoNewline -Value "uusi-keskeneräinen"
+    Set-Content -LiteralPath $recoveryBackup -Encoding utf8 -NoNewline -Value "vanha-palautettava"
+    Set-Content -LiteralPath (Join-Path $recoveryReports "latest.json") -Encoding utf8 -NoNewline -Value '{"runId":"old-run"}'
+    Set-Content -LiteralPath $recoveryJournal -Encoding utf8 -NoNewline -Value @'
+{
+  "schemaVersion": 1,
+  "runId": "crash-run",
+  "originalError": "CANCELLED: alkuperäinen julkaisuvirhe",
+  "records": [
+    {
+      "destination": "reports/lint.txt",
+      "temporary": "reports/lint.txt.tmp.crash-run",
+      "backup": "reports/lint.txt.backup.crash-run",
+      "hadOriginal": true,
+      "replaced": true
+    }
+  ]
+}
+'@
+
+    $recoveryTargetLock = [System.IO.File]::Open(
+        $recoveryTarget,
+        [System.IO.FileMode]::Open,
+        [System.IO.FileAccess]::Read,
+        [System.IO.FileShare]::Read
+    )
+    $failedRecoveryError = $null
+    $unexpectedRecoveryContext = $null
+    try {
+        try {
+            $unexpectedRecoveryContext = Enter-ProjectCheckRun -ProjectRoot $publicationRecoveryRoot
+        }
+        catch {
+            $failedRecoveryError = $_.Exception
+        }
+        finally {
+            if ($null -ne $unexpectedRecoveryContext) {
+                Stop-ProjectCheckRun -Context $unexpectedRecoveryContext
+            }
+        }
+
+        # Rikkoontuminen: rollback-virhe peittää alkuperäisen julkaisuvirheen tai poistaa ainoan aiemman backupin.
+        Assert-True ($null -ne $failedRecoveryError) "Lukittu rollback-kohde ei keskeyttänyt restart-palautusta."
+        Assert-True $failedRecoveryError.Message.StartsWith("CANCELLED: alkuperäinen julkaisuvirhe", [System.StringComparison]::Ordinal) "Rollback-virhe peitti alkuperäisen julkaisuvirheen."
+        Assert-Equal "vanha-palautettava" (Get-Content -Raw -LiteralPath $recoveryBackup) "Epäonnistunut rollback poisti palautettavan backupin."
+        Assert-True (Test-Path -LiteralPath $recoveryJournal -PathType Leaf) "Epäonnistunut rollback poisti palautusjournalin."
+    }
+    finally {
+        $recoveryTargetLock.Dispose()
+    }
+
+    # Rikkoontuminen: seuraava julkinen ajon aloitus ei viimeistele aiemmin epäonnistunutta palautusta.
+    $recoveredRun = Enter-ProjectCheckRun -ProjectRoot $publicationRecoveryRoot
+    try {
+        Assert-Equal "vanha-palautettava" (Get-Content -Raw -LiteralPath $recoveryTarget) "Restart-palautus ei palauttanut aiempaa flat-tiedostoa."
+        Assert-True (-not (Test-Path -LiteralPath $recoveryBackup)) "Onnistunut restart-palautus jätti backupin."
+        Assert-True (-not (Test-Path -LiteralPath $recoveryJournal)) "Onnistunut restart-palautus jätti journalin."
+    }
+    finally {
+        Stop-ProjectCheckRun -Context $recoveredRun
+    }
+}
+finally {
+    Remove-TestDirectory -Path $publicationRecoveryRoot
+}
+
 $configurationRoot = New-TestDirectory -Name "project-check-configuration"
 try {
     $configurationDirectory = Join-Path $configurationRoot "config"
