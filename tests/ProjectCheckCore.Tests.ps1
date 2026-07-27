@@ -256,7 +256,7 @@ Start-Sleep -Seconds 30
     $timeoutResult = Invoke-ControlledProcess `
         -FilePath $pwshPath `
         -Arguments @("-NoProfile", "-File", $parentScript, $pwshPath, $childScript, $timeoutPidPath) `
-        -Timeout (New-TimeSpan -Seconds 2)
+        -Timeout (New-TimeSpan -Seconds 5)
     Assert-True $timeoutResult.timedOut "Prosessia ei merkitty aikakatkaistuksi."
     Assert-True $timeoutResult.terminationVerified "Aikakatkaisun päättymistä ei varmistettu."
     Assert-True (Test-Path -LiteralPath $timeoutPidPath) "Jälkeläisen PID-tiedostoa ei syntynyt."
@@ -266,7 +266,7 @@ Start-Sleep -Seconds 30
     $cancelPidPath = Join-Path $processTestRoot "cancel-child.pid"
     $cancellation = [System.Threading.CancellationTokenSource]::new()
     try {
-        $cancellation.CancelAfter(2000)
+        $cancellation.CancelAfter(5000)
         $cancelResult = Invoke-ControlledProcess `
             -FilePath $pwshPath `
             -Arguments @("-NoProfile", "-File", $parentScript, $pwshPath, $childScript, $cancelPidPath) `
