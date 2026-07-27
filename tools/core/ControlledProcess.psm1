@@ -72,6 +72,90 @@ function Stop-ProcessTree {
     }
 }
 
+function Invoke-BoundedLineHandler {
+    param(
+        [Parameter(Mandatory)][scriptblock]$Handler,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Line,
+        [Parameter(Mandatory)][Diagnostics.Stopwatch]$Stopwatch,
+        [Parameter(Mandatory)][timespan]$Timeout,
+        [Parameter(Mandatory)][Threading.CancellationToken]$CancellationToken
+    )
+
+    if ($CancellationToken.IsCancellationRequested) {
+        return [pscustomobject]@{ timedOut = $false; cancelled = $true; output = @() }
+    }
+    if ($Stopwatch.Elapsed -ge $Timeout) {
+        return [pscustomobject]@{ timedOut = $true; cancelled = $false; output = @() }
+    }
+
+    $runspace = [runspacefactory]::CreateRunspace()
+    $runspace.Open()
+    $powerShell = [powershell]::Create()
+    $powerShell.Runspace = $runspace
+    $asyncResult = $null
+    try {
+        if ($null -ne $Handler.Module) {
+            $parameterNames = @(
+                $Handler.Ast.ParamBlock.Parameters |
+                    ForEach-Object { $_.Name.VariablePath.UserPath }
+            )
+            $automaticNames = @(
+                "args", "input", "null", "true", "false", "_", "PSItem",
+                "this", "Error", "Host", "PID", "PSHOME", "PSScriptRoot"
+            )
+            $referencedNames = @(
+                $Handler.Ast.FindAll(
+                    {
+                        param($ast)
+                        $ast -is [Management.Automation.Language.VariableExpressionAst]
+                    },
+                    $true
+                ) |
+                    ForEach-Object { $_.VariablePath.UserPath } |
+                    Where-Object { $_ -notin $parameterNames -and $_ -notin $automaticNames } |
+                    Sort-Object -Unique
+            )
+            foreach ($name in $referencedNames) {
+                $variable = $Handler.Module.SessionState.PSVariable.Get($name)
+                if ($null -ne $variable) {
+                    $runspace.SessionStateProxy.SetVariable($name, $variable.Value)
+                }
+            }
+        }
+
+        $null = $powerShell.AddScript($Handler.ToString()).AddArgument($Line)
+        $asyncResult = $powerShell.BeginInvoke()
+
+        while (-not $asyncResult.IsCompleted) {
+            if ($CancellationToken.IsCancellationRequested) {
+                $powerShell.Stop()
+                try { $null = $powerShell.EndInvoke($asyncResult) } catch {}
+                return [pscustomobject]@{ timedOut = $false; cancelled = $true; output = @() }
+            }
+            if ($Stopwatch.Elapsed -ge $Timeout) {
+                $powerShell.Stop()
+                try { $null = $powerShell.EndInvoke($asyncResult) } catch {}
+                return [pscustomobject]@{ timedOut = $true; cancelled = $false; output = @() }
+            }
+            [void]$asyncResult.AsyncWaitHandle.WaitOne(10)
+        }
+
+        $output = @($powerShell.EndInvoke($asyncResult))
+        if ($powerShell.HadErrors) {
+            throw "Handler pipeline reported an error."
+        }
+        return [pscustomobject]@{ timedOut = $false; cancelled = $false; output = $output }
+    }
+    finally {
+        if ($null -ne $asyncResult -and -not $asyncResult.IsCompleted) {
+            $powerShell.Stop()
+            try { $null = $powerShell.EndInvoke($asyncResult) } catch {}
+        }
+        $powerShell.Dispose()
+        $runspace.Dispose()
+    }
+}
+
 function Invoke-ControlledProcess {
     [CmdletBinding()]
     param(
@@ -183,11 +267,24 @@ function Invoke-ControlledProcess {
 
         if (-not $timedOut -and -not $cancelled) {
             try {
+                $handlerBoundaryReached = $false
                 foreach ($line in $rawStdoutLines) {
                     $safeLines = if ($null -eq $StdoutLineHandler) {
                         @(Protect-ProcessText -Text $line -Secrets $Secrets)
                     } else {
-                        @(& $StdoutLineHandler $line)
+                        $handlerResult = Invoke-BoundedLineHandler `
+                            -Handler $StdoutLineHandler `
+                            -Line $line `
+                            -Stopwatch $stopwatch `
+                            -Timeout $Timeout `
+                            -CancellationToken $CancellationToken
+                        if ($handlerResult.timedOut -or $handlerResult.cancelled) {
+                            $timedOut = $handlerResult.timedOut
+                            $cancelled = $handlerResult.cancelled
+                            $handlerBoundaryReached = $true
+                            break
+                        }
+                        @($handlerResult.output)
                     }
                     foreach ($safeLine in $safeLines) {
                         if ($null -ne $safeLine) {
@@ -195,17 +292,35 @@ function Invoke-ControlledProcess {
                         }
                     }
                 }
-                foreach ($line in $rawStderrLines) {
-                    $safeLines = if ($null -eq $StderrLineHandler) {
-                        @(Protect-ProcessText -Text $line -Secrets $Secrets)
-                    } else {
-                        @(& $StderrLineHandler $line)
-                    }
-                    foreach ($safeLine in $safeLines) {
-                        if ($null -ne $safeLine) {
-                            $stderrLines.Add((Protect-ProcessText -Text ([string]$safeLine) -Secrets $Secrets))
+                if (-not $handlerBoundaryReached) {
+                    foreach ($line in $rawStderrLines) {
+                        $safeLines = if ($null -eq $StderrLineHandler) {
+                            @(Protect-ProcessText -Text $line -Secrets $Secrets)
+                        } else {
+                            $handlerResult = Invoke-BoundedLineHandler `
+                                -Handler $StderrLineHandler `
+                                -Line $line `
+                                -Stopwatch $stopwatch `
+                                -Timeout $Timeout `
+                                -CancellationToken $CancellationToken
+                            if ($handlerResult.timedOut -or $handlerResult.cancelled) {
+                                $timedOut = $handlerResult.timedOut
+                                $cancelled = $handlerResult.cancelled
+                                $handlerBoundaryReached = $true
+                                break
+                            }
+                            @($handlerResult.output)
+                        }
+                        foreach ($safeLine in $safeLines) {
+                            if ($null -ne $safeLine) {
+                                $stderrLines.Add((Protect-ProcessText -Text ([string]$safeLine) -Secrets $Secrets))
+                            }
                         }
                     }
+                }
+                if ($handlerBoundaryReached) {
+                    $stdoutLines.Clear()
+                    $stderrLines.Clear()
                 }
             }
             catch {
