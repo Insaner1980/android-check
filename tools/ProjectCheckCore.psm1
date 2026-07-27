@@ -6,6 +6,7 @@ $coreModules = @(
     "core\ProjectCheckResult.psm1"
     "core\ControlledProcess.psm1"
     "core\RunLifecycle.psm1"
+    "core\ProjectCheckConfiguration.psm1"
 )
 
 foreach ($relativeModulePath in $coreModules) {
@@ -21,4 +22,9 @@ Export-ModuleMember -Function @(
     "Enter-ProjectCheckRun"
     "Stop-ProjectCheckRun"
     "Publish-ProjectCheckRun"
+    "Import-ProjectCheckToolLock"
+    "Import-AndroidCheckManifest"
+    "Import-ProjectCheckExceptions"
+    "Import-ProjectCheckConfiguration"
+    "Test-LockedPathToolVersion"
 )

@@ -481,4 +481,227 @@ finally {
     Remove-TestDirectory -Path $lifecycleRoot
 }
 
+$configurationRoot = New-TestDirectory -Name "project-check-configuration"
+try {
+    $configurationDirectory = Join-Path $configurationRoot "config"
+    New-Item -ItemType Directory -Path $configurationDirectory -Force | Out-Null
+    $toolLockPath = Join-Path $configurationDirectory "tools.lock.json"
+    $projectManifestPath = Join-Path $configurationDirectory "android-check.json"
+    $exceptionsPath = Join-Path $configurationDirectory "check-exceptions.json"
+
+    $validToolLock = @'
+{
+  "schemaVersion": 1,
+  "artifacts": [
+    {
+      "id": "semgrep",
+      "version": "1.2.3",
+      "sourceUrl": "https://github.com/semgrep/semgrep/releases/download/v1.2.3/semgrep.exe",
+      "artifactName": "semgrep.exe",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "os": ["windows"],
+      "architectures": ["x64"],
+      "versionCommand": ["semgrep", "--version"]
+    }
+  ]
+}
+'@
+    $validProjectManifest = @'
+{
+  "schemaVersion": 1,
+  "projects": [
+    {
+      "projectId": "example.android",
+      "modules": [
+        {
+          "id": "app",
+          "gradlePath": ":app",
+          "type": "application",
+          "variants": ["debug", "release"],
+          "sourceSets": ["main", "test", "androidTest"],
+          "tasks": {
+            "build": ":app:assemble",
+            "test": ":app:test",
+            "lint": ":app:lint",
+            "ktlint": ":app:ktlintCheck",
+            "detekt": ":app:detekt",
+            "stability": ":app:stabilityCheck"
+          },
+          "dependencyConfigurations": ["debugRuntimeClasspath", "releaseRuntimeClasspath"],
+          "scopes": {
+            "semgrep": ["app/src"],
+            "mobsf": ["app/src"],
+            "pmd": ["app/src/main"],
+            "osv": ["gradle.lockfile"],
+            "owasp": ["debugRuntimeClasspath"]
+          }
+        }
+      ],
+      "externalServices": [
+        {
+          "id": "github",
+          "condition": {
+            "field": "features.github",
+            "operator": "equals",
+            "value": true
+          }
+        }
+      ],
+      "reports": {
+        "directory": "reports",
+        "compatibilityFiles": ["lint.txt", "detekt.txt"]
+      },
+      "exceptions": {
+        "registry": "config/check-exceptions.json"
+      },
+      "requiredPhases": ["build", "lint"],
+      "optionalPhases": ["stability"]
+    }
+  ]
+}
+'@
+    $validExceptions = @'
+{
+  "schemaVersion": 1,
+  "exceptions": [
+    {
+      "tool": "semgrep",
+      "ruleId": "kotlin.security.literal-check",
+      "selector": {
+        "type": "path",
+        "value": "app/src/main/java/com/example/Safe.kt"
+      },
+      "justification": "Tarkka testiarvo ei sisällä tuotantosalaisuutta.",
+      "owner": "security-team",
+      "addedDate": "2026-01-01",
+      "expiryDate": "2027-01-01",
+      "trackingUrl": "https://example.com/issues/123"
+    }
+  ]
+}
+'@
+
+    Set-Content -LiteralPath $toolLockPath -Encoding utf8 -NoNewline -Value $validToolLock
+    Set-Content -LiteralPath $projectManifestPath -Encoding utf8 -NoNewline -Value $validProjectManifest
+    Set-Content -LiteralPath $exceptionsPath -Encoding utf8 -NoNewline -Value $validExceptions
+
+    # Rikkoontuminen: kelvolliset kirjaimelliset konfiguraatiot eivät lataudu yhtenä validoituna kokonaisuutena.
+    $configuration = Import-ProjectCheckConfiguration -ProjectRoot $configurationRoot -AsOf ([dateonly]"2026-07-27")
+    Assert-Equal "semgrep" $configuration.toolLock.artifacts[0].id "Työkalulukkoa ei ladattu."
+    Assert-Equal "example.android" $configuration.projectManifest.projects[0].projectId "Projektimanifestia ei ladattu."
+    Assert-Equal "kotlin.security.literal-check" $configuration.exceptions.exceptions[0].ruleId "Poikkeusrekisteriä ei ladattu."
+
+    # Rikkoontuminen: JSON-arvo suoritetaan PowerShell-koodina latauksen aikana.
+    $inertManifest = $validProjectManifest.Replace('"value": true', '"value": "$(Set-Content -LiteralPath config-executed.txt -Value owned)"')
+    Set-Content -LiteralPath $projectManifestPath -Encoding utf8 -NoNewline -Value $inertManifest
+    Push-Location $configurationRoot
+    try {
+        Import-AndroidCheckManifest -Path $projectManifestPath | Out-Null
+    }
+    finally {
+        Pop-Location
+    }
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $configurationRoot "config-executed.txt"))) "Konfiguraatio suoritti PowerShell-koodia."
+    Set-Content -LiteralPath $projectManifestPath -Encoding utf8 -NoNewline -Value $validProjectManifest
+
+    # Rikkoontuminen: virheellinen JSON hyväksytään konfiguraatioksi.
+    Set-Content -LiteralPath $toolLockPath -Encoding utf8 -NoNewline -Value '{"schemaVersion":'
+    Assert-Throws `
+        -Script { Import-ProjectCheckToolLock -Path $toolLockPath } `
+        -Pattern "CONFIG_INVALID/ERROR" `
+        -Message "Virheellinen JSON hyväksyttiin."
+    Set-Content -LiteralPath $toolLockPath -Encoding utf8 -NoNewline -Value $validToolLock
+
+    # Rikkoontuminen: tuntematon skeemaversio hyväksytään.
+    Set-Content -LiteralPath $toolLockPath -Encoding utf8 -NoNewline -Value $validToolLock.Replace('"schemaVersion": 1', '"schemaVersion": 99')
+    Assert-Throws `
+        -Script { Import-ProjectCheckToolLock -Path $toolLockPath } `
+        -Pattern "CONFIG_INVALID/ERROR.*schemaVersion" `
+        -Message "Tuntematon työkalulukon skeemaversio hyväksyttiin."
+    Set-Content -LiteralPath $toolLockPath -Encoding utf8 -NoNewline -Value $validToolLock
+
+    # Rikkoontuminen: päällekkäiset projekti-ID:t hyväksytään.
+    $duplicateProjects = $validProjectManifest.Replace(
+        '"projects": [',
+        '"projects": [{"projectId":"example.android","modules":[],"externalServices":[],"reports":{"directory":"reports","compatibilityFiles":[]},"exceptions":{"registry":"config/check-exceptions.json"},"requiredPhases":["build"],"optionalPhases":[]},'
+    )
+    Set-Content -LiteralPath $projectManifestPath -Encoding utf8 -NoNewline -Value $duplicateProjects
+    Assert-Throws `
+        -Script { Import-AndroidCheckManifest -Path $projectManifestPath } `
+        -Pattern "CONFIG_INVALID/ERROR.*projectId" `
+        -Message "Päällekkäinen projectId hyväksyttiin."
+
+    # Rikkoontuminen: päällekkäiset moduuli-ID:t hyväksytään.
+    $duplicateModules = $validProjectManifest.Replace(
+        '"modules": [',
+        '"modules": [{"id":"app","gradlePath":":duplicate","type":"library","variants":["debug"],"sourceSets":["main"],"tasks":{"build":":duplicate:assemble","test":":duplicate:test","lint":":duplicate:lint","ktlint":":duplicate:ktlintCheck","detekt":":duplicate:detekt","stability":":duplicate:stabilityCheck"},"dependencyConfigurations":["debugRuntimeClasspath"],"scopes":{"semgrep":["duplicate/src"],"mobsf":["duplicate/src"],"pmd":["duplicate/src"],"osv":["gradle.lockfile"],"owasp":["debugRuntimeClasspath"]}},'
+    )
+    Set-Content -LiteralPath $projectManifestPath -Encoding utf8 -NoNewline -Value $duplicateModules
+    Assert-Throws `
+        -Script { Import-AndroidCheckManifest -Path $projectManifestPath } `
+        -Pattern "CONFIG_INVALID/ERROR.*module.*id|CONFIG_INVALID/ERROR.*moduleId" `
+        -Message "Päällekkäinen moduuli-ID hyväksyttiin."
+
+    # Rikkoontuminen: Gradle-komentorivi hyväksytään yhden tehtäväpolun sijaan.
+    $invalidTaskManifest = $validProjectManifest.Replace('"build": ":app:assemble"', '"build": "./gradlew :app:assemble"')
+    Set-Content -LiteralPath $projectManifestPath -Encoding utf8 -NoNewline -Value $invalidTaskManifest
+    Assert-Throws `
+        -Script { Import-AndroidCheckManifest -Path $projectManifestPath } `
+        -Pattern "CONFIG_INVALID/ERROR.*task" `
+        -Message "Virheellinen tehtävädata hyväksyttiin."
+
+    # Rikkoontuminen: projektin ulkopuolelle karkaava scope hyväksytään.
+    $invalidScopeManifest = $validProjectManifest.Replace('"semgrep": ["app/src"]', '"semgrep": ["../outside"]')
+    Set-Content -LiteralPath $projectManifestPath -Encoding utf8 -NoNewline -Value $invalidScopeManifest
+    Assert-Throws `
+        -Script { Import-AndroidCheckManifest -Path $projectManifestPath } `
+        -Pattern "CONFIG_INVALID/ERROR.*scope" `
+        -Message "Virheellinen scope-data hyväksyttiin."
+    Set-Content -LiteralPath $projectManifestPath -Encoding utf8 -NoNewline -Value $validProjectManifest
+
+    # Rikkoontuminen: vanhentunut poikkeus hyväksytään aktiiviseksi.
+    $expiredExceptions = $validExceptions.Replace('"expiryDate": "2027-01-01"', '"expiryDate": "2026-01-02"')
+    Set-Content -LiteralPath $exceptionsPath -Encoding utf8 -NoNewline -Value $expiredExceptions
+    Assert-Throws `
+        -Script { Import-ProjectCheckExceptions -Path $exceptionsPath -AsOf ([dateonly]"2026-07-27") } `
+        -Pattern "CONFIG_INVALID/ERROR.*expired" `
+        -Message "Vanhentunut poikkeus hyväksyttiin."
+
+    # Rikkoontuminen: perusteluton tai omistajaton poikkeus hyväksytään.
+    $ownerlessExceptions = $validExceptions.Replace('"owner": "security-team"', '"owner": ""')
+    Set-Content -LiteralPath $exceptionsPath -Encoding utf8 -NoNewline -Value $ownerlessExceptions
+    Assert-Throws `
+        -Script { Import-ProjectCheckExceptions -Path $exceptionsPath -AsOf ([dateonly]"2026-07-27") } `
+        -Pattern "CONFIG_INVALID/ERROR.*owner" `
+        -Message "Omistajaton poikkeus hyväksyttiin."
+
+    # Rikkoontuminen: koko polkuavaruuden tai sääntöperheen poikkeus hyväksytään.
+    $broadExceptions = $validExceptions.Replace('"kotlin.security.literal-check"', '"kotlin.security.*"').Replace('"app/src/main/java/com/example/Safe.kt"', '"**/*"')
+    Set-Content -LiteralPath $exceptionsPath -Encoding utf8 -NoNewline -Value $broadExceptions
+    Assert-Throws `
+        -Script { Import-ProjectCheckExceptions -Path $exceptionsPath -AsOf ([dateonly]"2026-07-27") } `
+        -Pattern "CONFIG_INVALID/ERROR.*broad|CONFIG_INVALID/ERROR.*rule" `
+        -Message "Liian laaja poikkeus hyväksyttiin."
+    Set-Content -LiteralPath $exceptionsPath -Encoding utf8 -NoNewline -Value $validExceptions
+
+    # Rikkoontuminen: PATH-työkalun toteutunut väärä versio hyväksytään lukon versioksi.
+    $wrongVersionArtifact = [pscustomobject]@{
+        id = "pwsh"
+        version = "0.0.0-never"
+        sourceUrl = "https://github.com/PowerShell/PowerShell/releases"
+        artifactName = "pwsh.exe"
+        sha256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        os = @("windows")
+        architectures = @("x64")
+        versionCommand = @("pwsh.exe", "-NoProfile", "-Command", '[Console]::Out.Write($PSVersionTable.PSVersion.ToString())')
+    }
+    Assert-Throws `
+        -Script { Test-LockedPathToolVersion -Artifact $wrongVersionArtifact } `
+        -Pattern "TOOL_VERSION_MISMATCH/ERROR" `
+        -Message "Väärä PATH-työkaluversio hyväksyttiin."
+}
+finally {
+    Remove-TestDirectory -Path $configurationRoot
+}
+
 Write-Output "ProjectCheckCore.Tests.ps1 OK"
