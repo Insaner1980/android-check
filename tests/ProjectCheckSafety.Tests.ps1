@@ -287,6 +287,103 @@ exit 183
         Assert-True ($content -notmatch [regex]::Escape($fixtureSecret)) "Testisalaisuus päätyi tiedostoon $($file.FullName)."
         Assert-True ($content -notmatch [regex]::Escape("raw-v2-$fixtureSecret")) "RawV2 päätyi tiedostoon $($file.FullName)."
     }
+
+    $deepSecScript = Join-Path $temporaryRoot "fake-deepsec.ps1"
+    Set-Content -LiteralPath $deepSecScript -Encoding utf8 -Value @'
+param([Parameter(ValueFromRemainingArguments = $true)][string[]]$Remaining)
+$Remaining | ConvertTo-Json -Compress | Set-Content -LiteralPath $env:DEEPSEC_INVOCATION_LOG -Encoding utf8
+[Console]::Out.WriteLine("raw source must not be published")
+exit 0
+'@
+    $deepSecLog = Join-Path $temporaryRoot "deepsec-invocation.json"
+    $deepSecManifest = [pscustomobject]@{
+        sourceScopes = @("app/src/main", "shared/src/commonMain")
+        fileTypes = @(".kt", ".kts", ".java", ".xml")
+        excludes = @("**/build/**", "**/generated/**")
+    }
+
+    $missingApproval = Invoke-SafeDeepSecCheck `
+        -ProjectRoot $temporaryRoot -RunId "deepsec-no-approval" `
+        -Manifest $deepSecManifest -Provider "openai" `
+        -Executable (Get-Command pwsh.exe).Source `
+        -Arguments @("-NoProfile", "-File", $deepSecScript) `
+        -Environment @{ DEEPSEC_INVOCATION_LOG = $deepSecLog } `
+        -ToolVersion "2.2.9"
+    Assert-Equal "ERROR" $missingApproval.state "DeepSec ilman hyväksyntää ei ole ERROR."
+    Assert-Equal 2 $missingApproval.exitCode "DeepSec ilman hyväksyntää ei ole ERROR/2."
+    Assert-Equal "APPROVAL_REQUIRED" $missingApproval.reasonCode "DeepSecin puuttuvan hyväksynnän syykoodi on väärä."
+    Assert-True (-not (Test-Path -LiteralPath $deepSecLog)) "DeepSec käynnistyi ilman -AllowExternalAI-lupaa."
+
+    $missingProvider = Invoke-SafeDeepSecCheck `
+        -ProjectRoot $temporaryRoot -RunId "deepsec-no-provider" `
+        -Manifest $deepSecManifest -AllowExternalAI `
+        -Executable (Get-Command pwsh.exe).Source `
+        -Arguments @("-NoProfile", "-File", $deepSecScript) `
+        -Environment @{ DEEPSEC_INVOCATION_LOG = $deepSecLog } `
+        -ToolVersion "2.2.9"
+    Assert-Equal "ERROR" $missingProvider.state "DeepSec ilman provideria ei ole ERROR."
+    Assert-Equal "PROVIDER_REQUIRED" $missingProvider.reasonCode "DeepSecin puuttuvan providerin syykoodi on väärä."
+    Assert-True (-not (Test-Path -LiteralPath $deepSecLog)) "DeepSec käynnistyi ilman provideria."
+
+    $deepSecPlan = Invoke-SafeDeepSecCheck `
+        -ProjectRoot $temporaryRoot -RunId "deepsec-plan" `
+        -Manifest $deepSecManifest -PlanOnly `
+        -Executable (Get-Command pwsh.exe).Source `
+        -Arguments @("-NoProfile", "-File", $deepSecScript) `
+        -Environment @{ DEEPSEC_INVOCATION_LOG = $deepSecLog } `
+        -ToolVersion "2.2.9"
+    Assert-Equal $false $deepSecPlan.allowExternalAI "PlanOnly väitti hyväksynnän annetuksi."
+    Assert-Equal "<required>" $deepSecPlan.provider "PlanOnly ei näytä provider-vaatimusta."
+    Assert-Equal "app/src/main,shared/src/commonMain" ($deepSecPlan.sourceScopes -join ",") "PlanOnlyn lähdekoodilaajuus on väärä."
+    Assert-Equal ".kt,.kts,.java,.xml" ($deepSecPlan.fileTypes -join ",") "PlanOnlyn tiedostotyypit puuttuvat."
+    Assert-Equal "**/build/**,**/generated/**" ($deepSecPlan.excludes -join ",") "PlanOnlyn poissulut puuttuvat."
+    Assert-True ($deepSecPlan.externalConnection -match "external") "PlanOnly ei kerro ulkoisesta yhteydestä."
+    Assert-True ($deepSecPlan.costWarning -match "cost") "PlanOnly ei näytä kustannusvaroitusta."
+    Assert-True (-not (Test-Path -LiteralPath $deepSecLog)) "DeepSec -PlanOnly käynnisti prosessin."
+
+    $unsupportedProvider = Invoke-SafeDeepSecCheck `
+        -ProjectRoot $temporaryRoot -RunId "deepsec-provider-invalid" `
+        -Manifest $deepSecManifest -AllowExternalAI -Provider "unsupported" `
+        -Executable (Get-Command pwsh.exe).Source `
+        -Arguments @("-NoProfile", "-File", $deepSecScript) `
+        -Environment @{ DEEPSEC_INVOCATION_LOG = $deepSecLog } `
+        -ToolVersion "2.2.9"
+    Assert-Equal "ERROR" $unsupportedProvider.state "Tuntematon DeepSec-provider hyväksyttiin."
+    Assert-Equal "CONFIG_INVALID" $unsupportedProvider.reasonCode "Tuntemattoman providerin syykoodi on väärä."
+    Assert-True (-not (Test-Path -LiteralPath $deepSecLog)) "Tuntematon provider käynnisti DeepSecin."
+
+    $deepSecStaging = Join-Path $temporaryRoot "reports\.staging\deepsec-run"
+    New-Item -ItemType Directory -Force -Path $deepSecStaging | Out-Null
+    $approvedDeepSec = Invoke-SafeDeepSecCheck `
+        -ProjectRoot $temporaryRoot -StagingRoot $deepSecStaging -RunId "deepsec-run" `
+        -Manifest $deepSecManifest -AllowExternalAI -Provider "openai" `
+        -Executable (Get-Command pwsh.exe).Source `
+        -Arguments @("-NoProfile", "-File", $deepSecScript) `
+        -Environment @{ DEEPSEC_INVOCATION_LOG = $deepSecLog } `
+        -ToolVersion "2.2.9"
+    Assert-Equal "CLEAN" $approvedDeepSec.state "Hyväksytty DeepSec-testiprosessi ei onnistunut."
+    Assert-True (Test-Path -LiteralPath $deepSecLog -PathType Leaf) "Hyväksytty DeepSec ei käynnistänyt testiprosessia."
+    $deepSecArguments = @(Get-Content -Raw -LiteralPath $deepSecLog | ConvertFrom-Json)
+    Assert-True ($deepSecArguments -contains "--provider") "DeepSec-prosessille ei välitetty provideria."
+    Assert-True ($deepSecArguments -contains "openai") "DeepSec-prosessin provider on väärä."
+    Assert-True ($deepSecArguments -contains "app/src/main") "Manifestin app-laajuus puuttuu DeepSec-kutsusta."
+    Assert-True ($deepSecArguments -contains "shared/src/commonMain") "Manifestin shared-laajuus puuttuu DeepSec-kutsusta."
+    Assert-True ($deepSecArguments -notcontains ".") "DeepSec sai manifestin ulkopuolisen koko projektin laajuuden."
+    $deepSecReportPath = Join-Path $deepSecStaging "deepsec.json"
+    $deepSecReport = Get-Content -Raw -LiteralPath $deepSecReportPath
+    foreach ($requiredValue in @("openai", "2.2.9", "app/src/main", "shared/src/commonMain", "cost")) {
+        Assert-True ($deepSecReport -match [regex]::Escape($requiredValue)) "DeepSec-raportista puuttuu turvallinen arvo '$requiredValue'."
+    }
+    foreach ($forbiddenValue in @("raw source must not be published", "token", "secret")) {
+        Assert-True ($deepSecReport -notmatch [regex]::Escape($forbiddenValue)) "DeepSec-raportti sisältää kielletyn arvon '$forbiddenValue'."
+    }
+
+    foreach ($command in @("android-check", "security-check", "security-check-full", "ci")) {
+        $plan = @(Get-AndroidSafetyCommandPlan -Command $command)
+        Assert-True (
+            @($plan | Where-Object { [string]$_ -match "DeepSec" }).Count -eq 0
+        ) "Komennon '$command' plan sisältää DeepSecin."
+    }
 }
 finally {
     if (Test-Path -LiteralPath $temporaryRoot) {

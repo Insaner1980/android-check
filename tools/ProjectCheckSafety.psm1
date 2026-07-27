@@ -351,7 +351,181 @@ function Invoke-SafeTruffleHogScan {
         -DisplayCommand $processResult.displayCommand
 }
 
+$script:SupportedDeepSecProviders = @("anthropic", "google", "openai")
+
+function Resolve-DeepSecPolicy {
+    param(
+        [Parameter(Mandatory)]$Manifest,
+        [AllowNull()][AllowEmptyString()][string]$Provider,
+        [switch]$AllowExternalAI
+    )
+
+    $sourceScopes = @($Manifest.sourceScopes)
+    $fileTypes = @($Manifest.fileTypes)
+    $excludes = @($Manifest.excludes)
+    if ($sourceScopes.Count -eq 0 -or $fileTypes.Count -eq 0) {
+        throw "DeepSec manifest source scope and file types are required."
+    }
+    foreach ($scope in $sourceScopes) {
+        if (
+            [string]::IsNullOrWhiteSpace([string]$scope) -or
+            [IO.Path]::IsPathRooted([string]$scope) -or
+            [string]$scope -match '(^|[\\/])[.][.]([\\/]|$)'
+        ) {
+            throw "DeepSec source scopes must be project-relative."
+        }
+    }
+
+    $normalizedProvider = if ([string]::IsNullOrWhiteSpace($Provider)) {
+        "<required>"
+    }
+    else {
+        $Provider.ToLowerInvariant()
+    }
+    return [pscustomobject][ordered]@{
+        allowExternalAI = [bool]$AllowExternalAI
+        provider = $normalizedProvider
+        sourceScopes = @($sourceScopes)
+        fileTypes = @($fileTypes)
+        excludes = @($excludes)
+        externalConnection = "Uploads manifest-scoped source files to an external AI provider."
+        costWarning = "External AI usage may incur provider cost."
+    }
+}
+
+function Invoke-SafeDeepSecCheck {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$ProjectRoot,
+        [string]$StagingRoot,
+        [Parameter(Mandatory)][string]$RunId,
+        [Parameter(Mandatory)]$Manifest,
+        [switch]$AllowExternalAI,
+        [AllowNull()][AllowEmptyString()][string]$Provider,
+        [switch]$PlanOnly,
+        [Parameter(Mandatory)][string]$Executable,
+        [string[]]$Arguments = @(),
+        [hashtable]$Environment = @{},
+        [Parameter(Mandatory)][string]$ToolVersion,
+        [timespan]$Timeout = (Get-ProjectCheckTimeout -CheckType DeepSec)
+    )
+
+    $startedAt = [datetimeoffset]::UtcNow
+    $project = Split-Path -Leaf ([IO.Path]::GetFullPath($ProjectRoot).TrimEnd("\", "/"))
+    try {
+        $policy = Resolve-DeepSecPolicy -Manifest $Manifest -Provider $Provider -AllowExternalAI:$AllowExternalAI
+    }
+    catch {
+        return New-SafetyResult -State ERROR -ReasonCode CONFIG_INVALID -Project $project -RunId $RunId `
+            -StartedAt $startedAt -Tool DeepSec -ToolVersion $ToolVersion `
+            -Summary "DeepSec manifest policy is invalid."
+    }
+
+    if ($PlanOnly) {
+        return $policy
+    }
+    if (-not $AllowExternalAI) {
+        return New-SafetyResult -State ERROR -ReasonCode APPROVAL_REQUIRED -Project $project -RunId $RunId `
+            -StartedAt $startedAt -Tool DeepSec -ToolVersion $ToolVersion `
+            -Summary "DeepSec requires explicit -AllowExternalAI approval." `
+            -DisplayCommand "ds -AllowExternalAI -Provider <name>"
+    }
+    if ([string]::IsNullOrWhiteSpace($Provider)) {
+        return New-SafetyResult -State ERROR -ReasonCode PROVIDER_REQUIRED -Project $project -RunId $RunId `
+            -StartedAt $startedAt -Tool DeepSec -ToolVersion $ToolVersion `
+            -Summary "DeepSec requires an explicit provider." `
+            -DisplayCommand "ds -AllowExternalAI -Provider <name>"
+    }
+    if ($policy.provider -notin $script:SupportedDeepSecProviders) {
+        return New-SafetyResult -State ERROR -ReasonCode CONFIG_INVALID -Project $project -RunId $RunId `
+            -StartedAt $startedAt -Tool DeepSec -ToolVersion $ToolVersion `
+            -Summary "DeepSec provider is not supported." `
+            -DisplayCommand "ds -AllowExternalAI -Provider <supported>"
+    }
+    if (
+        [string]::IsNullOrWhiteSpace($StagingRoot) -or
+        -not (Test-PathWithinRoot -Path $StagingRoot -Root (Join-Path $ProjectRoot "reports\.staging"))
+    ) {
+        return New-SafetyResult -State ERROR -ReasonCode CONFIG_INVALID -Project $project -RunId $RunId `
+            -StartedAt $startedAt -Tool DeepSec -ToolVersion $ToolVersion `
+            -Summary "DeepSec staging root is invalid."
+    }
+    New-Item -ItemType Directory -Force -Path $StagingRoot | Out-Null
+
+    $safeArguments = @($Arguments)
+    $safeArguments += @("--provider", $policy.provider)
+    foreach ($scope in $policy.sourceScopes) {
+        $safeArguments += @("--source", [string]$scope)
+    }
+    foreach ($fileType in $policy.fileTypes) {
+        $safeArguments += @("--file-type", [string]$fileType)
+    }
+    foreach ($exclude in $policy.excludes) {
+        $safeArguments += @("--exclude", [string]$exclude)
+    }
+
+    try {
+        $processResult = Invoke-ControlledProcess `
+            -FilePath $Executable `
+            -Arguments $safeArguments `
+            -Environment $Environment `
+            -WorkingDirectory $ProjectRoot `
+            -Timeout $Timeout
+    }
+    catch {
+        return New-SafetyResult -State ERROR -ReasonCode PROCESS_FAILED -Project $project -RunId $RunId `
+            -StartedAt $startedAt -Tool DeepSec -ToolVersion $ToolVersion `
+            -Summary "DeepSec process could not be started."
+    }
+    if ($processResult.timedOut) {
+        return New-SafetyResult -State ERROR -ReasonCode TIMEOUT -Project $project -RunId $RunId `
+            -StartedAt $startedAt -Tool DeepSec -ToolVersion $ToolVersion `
+            -Summary "DeepSec timed out." -DisplayCommand $processResult.displayCommand
+    }
+    if ($processResult.exitCode -ne 0) {
+        return New-SafetyResult -State ERROR -ReasonCode PROCESS_FAILED -Project $project -RunId $RunId `
+            -StartedAt $startedAt -Tool DeepSec -ToolVersion $ToolVersion `
+            -Summary "DeepSec process failed." -DisplayCommand $processResult.displayCommand
+    }
+
+    $reportPath = Join-Path $StagingRoot "deepsec.json"
+    [pscustomobject][ordered]@{
+        provider = $policy.provider
+        toolVersion = $ToolVersion
+        sourceScopes = @($policy.sourceScopes)
+        fileTypes = @($policy.fileTypes)
+        excludes = @($policy.excludes)
+        externalConnection = $policy.externalConnection
+        costWarning = $policy.costWarning
+    } | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $reportPath -Encoding utf8
+
+    return New-SafetyResult -State CLEAN -ReasonCode CLEAN -Project $project -RunId $RunId `
+        -StartedAt $startedAt -Tool DeepSec -ToolVersion $ToolVersion `
+        -Summary "DeepSec completed for the approved manifest scope." `
+        -ReportArtifacts @([IO.Path]::GetRelativePath($ProjectRoot, $reportPath).Replace("\", "/")) `
+        -DisplayCommand $processResult.displayCommand
+}
+
+function Get-AndroidSafetyCommandPlan {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [ValidateSet("android-check", "security-check", "security-check-full", "ci", "deep-sec")]
+        [string]$Command
+    )
+
+    switch ($Command) {
+        "android-check" { return @("project semgrep", "mobsfscan") }
+        "security-check" { return @("dependency check", "secret scan", "semgrep kotlin") }
+        "security-check-full" { return @("dependency check", "secret scan", "semgrep kotlin", "project semgrep", "mobsfscan") }
+        "ci" { return @("lint", "build", "test", "semgrep", "osv") }
+        "deep-sec" { return @("DeepSec requires -AllowExternalAI and -Provider <supported>.") }
+    }
+}
+
 Export-ModuleMember -Function @(
     "Test-AndroidLintArtifacts"
     "Invoke-SafeTruffleHogScan"
+    "Invoke-SafeDeepSecCheck"
+    "Get-AndroidSafetyCommandPlan"
 )
