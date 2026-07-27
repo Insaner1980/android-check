@@ -1,0 +1,540 @@
+#Requires -Version 5.1
+
+$ErrorActionPreference = "Stop"
+
+$workspaceRoot = Split-Path -Parent $PSScriptRoot
+$modulePath = Join-Path $workspaceRoot "tools\AndroidProjectChecks.psm1"
+$profilePath = Join-Path $HOME "Documents\PowerShell\Microsoft.PowerShell_profile.ps1"
+$projectRoots = @(
+    "C:\Dev\Corners_Apart_Android",
+    "C:\Dev\KnitTools",
+    "C:\Dev\dBcheck",
+    "C:\Dev\FrameFix",
+    "C:\Dev\runcheck"
+)
+$wrapperNames = @(
+    "lc",
+    "sc",
+    "ac",
+    "dc",
+    "ss",
+    "ds",
+    "ms",
+    "os",
+    "ql",
+    "db",
+    "pc",
+    "cs",
+    "cr",
+    "ga"
+)
+$removedWrapperNames = @(
+    "lint-check",
+    "security-check"
+)
+
+function Assert-True {
+    param(
+        [Parameter(Mandatory)][bool]$Condition,
+        [Parameter(Mandatory)][string]$Message
+    )
+
+    if (-not $Condition) {
+        throw $Message
+    }
+}
+
+function Assert-Equal {
+    param(
+        [Parameter(Mandatory)]$Expected,
+        [Parameter(Mandatory)]$Actual,
+        [Parameter(Mandatory)][string]$Message
+    )
+
+    if ($Expected -ne $Actual) {
+        throw "$Message Expected: '$Expected'. Actual: '$Actual'."
+    }
+}
+
+Assert-True (Test-Path -LiteralPath $modulePath) "Keskitetty AndroidProjectChecks.psm1 puuttuu."
+
+Import-Module $modulePath -Force
+Assert-True ([bool](Get-Command Invoke-AndroidProjectCheck -ErrorAction SilentlyContinue)) "Invoke-AndroidProjectCheck ei ole exportattu."
+
+$moduleSource = Get-Content -Raw -LiteralPath $modulePath
+$initializeEnvironmentStart = $moduleSource.IndexOf("function Initialize-AndroidCheckEnvironment")
+$resolveRootStart = $moduleSource.IndexOf("function Resolve-AndroidProjectRoot")
+Assert-True ($initializeEnvironmentStart -ge 0 -and $resolveRootStart -gt $initializeEnvironmentStart) "Initialize-AndroidCheckEnvironment-lohkoa ei loytynyt."
+$initializeEnvironmentSource = $moduleSource.Substring($initializeEnvironmentStart, $resolveRootStart - $initializeEnvironmentStart)
+Assert-True ($initializeEnvironmentSource -notmatch "NVD_API_KEY") "Yleinen init ei saa nostaa NVD_API_KEY-salaisuutta kaikkiin Gradle-komentoihin."
+
+$owaspStart = $moduleSource.IndexOf("function Invoke-OwaspDependencyCheck")
+$dependencyCommandStart = $moduleSource.IndexOf("function Invoke-DependencyCheckCommand")
+Assert-True ($owaspStart -ge 0 -and $dependencyCommandStart -gt $owaspStart) "Invoke-OwaspDependencyCheck-lohkoa ei loytynyt."
+$owaspSource = $moduleSource.Substring($owaspStart, $dependencyCommandStart - $owaspStart)
+Assert-True ($owaspSource -match "NVD_API_KEY") "NVD_API_KEY pitää rajata OWASP dependency-check -ajon ympäristöön."
+
+$tempRootBase = [System.IO.Path]::GetTempPath()
+$maskedNvdRoot = Join-Path $tempRootBase "android-check-mask-nvd-$([guid]::NewGuid().ToString('N'))"
+$previousNvdApiKey = [Environment]::GetEnvironmentVariable("NVD_API_KEY", "Process")
+try {
+    New-Item -ItemType Directory -Force -Path (Join-Path $maskedNvdRoot "app") | Out-Null
+    Set-Content -LiteralPath (Join-Path $maskedNvdRoot "settings.gradle.kts") -Encoding utf8 -Value 'pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }'
+    Set-Content -LiteralPath (Join-Path $maskedNvdRoot "app\build.gradle.kts") -Encoding utf8 -Value ''
+    Set-Content -LiteralPath (Join-Path $maskedNvdRoot "gradlew.bat") -Encoding ascii -Value @(
+        '@echo off',
+        'echo task=%*',
+        'echo NVD_API_KEY=%NVD_API_KEY%',
+        'echo NVD_API_KEY=%NVD_API_KEY%>>"%~dp0nvd-env.txt"',
+        'exit /b 0'
+    )
+
+    [Environment]::SetEnvironmentVariable("NVD_API_KEY", "android-check-secret-test", "Process")
+    Invoke-AndroidProjectCheck -Command "lint-check" -Root $maskedNvdRoot | Out-Null
+    $maskedNvdEnvironmentText = Get-Content -Raw -LiteralPath (Join-Path $maskedNvdRoot "nvd-env.txt")
+    Assert-True ($maskedNvdEnvironmentText.Contains("NVD_API_KEY=")) "Fake Gradle ei kirjoittanut odotettua NVD_API_KEY-rivia."
+    Assert-True (-not $maskedNvdEnvironmentText.Contains("android-check-secret-test")) "lint-check ei saa valittaa NVD_API_KEY-salaisuutta Gradle-prosessille."
+}
+finally {
+    [Environment]::SetEnvironmentVariable("NVD_API_KEY", $previousNvdApiKey, "Process")
+    if (Test-Path -LiteralPath $maskedNvdRoot) {
+        $resolvedTempRootBase = (Resolve-Path -LiteralPath $tempRootBase).Path
+        $resolvedMaskedNvdRoot = (Resolve-Path -LiteralPath $maskedNvdRoot).Path
+        Assert-True ($resolvedMaskedNvdRoot.StartsWith($resolvedTempRootBase, [System.StringComparison]::OrdinalIgnoreCase)) "Valiaikainen testihakemisto ei ole temp-hakemiston alla."
+        Remove-Item -LiteralPath $resolvedMaskedNvdRoot -Recurse -Force
+    }
+}
+
+$tempRootBase = [System.IO.Path]::GetTempPath()
+$existingDependencyCheckDbRoot = Join-Path $tempRootBase "android-check-existing-odc-db-$([guid]::NewGuid().ToString('N'))"
+$previousDependencyCheckAutoUpdate = [Environment]::GetEnvironmentVariable("DEPENDENCY_CHECK_AUTO_UPDATE", "Process")
+try {
+    New-Item -ItemType Directory -Force -Path (Join-Path $existingDependencyCheckDbRoot "app") | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $existingDependencyCheckDbRoot "gradle") | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $existingDependencyCheckDbRoot ".gradle\dependency-check-data") | Out-Null
+    Set-Content -LiteralPath (Join-Path $existingDependencyCheckDbRoot "settings.gradle.kts") -Encoding utf8 -Value 'pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }'
+    Set-Content -LiteralPath (Join-Path $existingDependencyCheckDbRoot "app\build.gradle.kts") -Encoding utf8 -Value ''
+    Set-Content -LiteralPath (Join-Path $existingDependencyCheckDbRoot "gradle\verification-metadata.xml") -Encoding utf8 -Value '<verification-metadata />'
+    Set-Content -LiteralPath (Join-Path $existingDependencyCheckDbRoot "gradle\osv-scanner.toml") -Encoding utf8 -Value @(
+        '[[PackageOverrides]]',
+        'ecosystem = "Maven"',
+        'ignore = true'
+    )
+    Set-Content -LiteralPath (Join-Path $existingDependencyCheckDbRoot ".gradle\dependency-check-data\odc.mv.db") -Encoding utf8 -Value 'fake db'
+    Set-Content -LiteralPath (Join-Path $existingDependencyCheckDbRoot "gradlew.bat") -Encoding ascii -Value @(
+        '@echo off',
+        'echo autoUpdate=%DEPENDENCY_CHECK_AUTO_UPDATE%>>"%~dp0dependency-check-env.txt"',
+        'if not "%DEPENDENCY_CHECK_TASK%"=="" echo taskOverride=%DEPENDENCY_CHECK_TASK%>>"%~dp0dependency-check-env.txt"',
+        'echo %* | findstr /c:"dependencyCheckAnalyze" >nul',
+        'if %errorlevel%==0 (',
+        '  mkdir "%~dp0reports" 2>nul',
+        '  echo {"dependencies": []}>"%~dp0reports\dependency-check-report.json"',
+        ')',
+        'exit /b 0'
+    )
+
+    [Environment]::SetEnvironmentVariable("DEPENDENCY_CHECK_AUTO_UPDATE", $null, "Process")
+    Invoke-AndroidProjectCheck -Command "dependency-check" -Root $existingDependencyCheckDbRoot 6>&1 | Out-Null
+    $dependencyCheckEnvironmentText = Get-Content -Raw -LiteralPath (Join-Path $existingDependencyCheckDbRoot "dependency-check-env.txt")
+    Assert-True (-not $dependencyCheckEnvironmentText.Contains("autoUpdate=false")) "OWASP Dependency-Check ei saa pakottaa autoUpdate=false vain siksi, etta paikallinen tietokanta on olemassa."
+}
+finally {
+    [Environment]::SetEnvironmentVariable("DEPENDENCY_CHECK_AUTO_UPDATE", $previousDependencyCheckAutoUpdate, "Process")
+    if (Test-Path -LiteralPath $existingDependencyCheckDbRoot) {
+        $resolvedTempRootBase = (Resolve-Path -LiteralPath $tempRootBase).Path
+        $resolvedExistingDependencyCheckDbRoot = (Resolve-Path -LiteralPath $existingDependencyCheckDbRoot).Path
+        Assert-True ($resolvedExistingDependencyCheckDbRoot.StartsWith($resolvedTempRootBase, [System.StringComparison]::OrdinalIgnoreCase)) "Valiaikainen testihakemisto ei ole temp-hakemiston alla."
+        Remove-Item -LiteralPath $resolvedExistingDependencyCheckDbRoot -Recurse -Force
+    }
+}
+
+$tempRootBase = [System.IO.Path]::GetTempPath()
+$staleDependencyCheckReportRoot = Join-Path $tempRootBase "android-check-stale-odc-report-$([guid]::NewGuid().ToString('N'))"
+try {
+    New-Item -ItemType Directory -Force -Path (Join-Path $staleDependencyCheckReportRoot "app") | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $staleDependencyCheckReportRoot "gradle") | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $staleDependencyCheckReportRoot "reports") | Out-Null
+    Set-Content -LiteralPath (Join-Path $staleDependencyCheckReportRoot "settings.gradle.kts") -Encoding utf8 -Value 'pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }'
+    Set-Content -LiteralPath (Join-Path $staleDependencyCheckReportRoot "app\build.gradle.kts") -Encoding utf8 -Value ''
+    Set-Content -LiteralPath (Join-Path $staleDependencyCheckReportRoot "gradle\verification-metadata.xml") -Encoding utf8 -Value '<verification-metadata />'
+    Set-Content -LiteralPath (Join-Path $staleDependencyCheckReportRoot "gradle\osv-scanner.toml") -Encoding utf8 -Value @(
+        '[[PackageOverrides]]',
+        'ecosystem = "Maven"',
+        'ignore = true'
+    )
+    Set-Content -LiteralPath (Join-Path $staleDependencyCheckReportRoot "reports\dependency-check-report.json") -Encoding utf8 -Value '{"dependencies":[{"fileName":"stale.jar","packages":[{"id":"pkg:maven/stale@1.0"}],"vulnerabilities":[{"name":"STALE-CVE"}]}]}'
+    Set-Content -LiteralPath (Join-Path $staleDependencyCheckReportRoot "gradlew.bat") -Encoding ascii -Value @(
+        '@echo off',
+        'echo %* | findstr /c:"dependencyCheckAnalyze" >nul',
+        'if %errorlevel%==0 exit /b 1',
+        'exit /b 0'
+    )
+
+    Invoke-AndroidProjectCheck -Command "dependency-check" -Root $staleDependencyCheckReportRoot 6>&1 | Out-Null
+    $dependencyCheckReport = Get-Content -Raw -LiteralPath (Join-Path $staleDependencyCheckReportRoot "reports\security-deps.txt")
+    Assert-True (-not $dependencyCheckReport.Contains("STALE-CVE")) "Epaonnistunut OWASP-ajo ei saa parsia vanhaa dependency-check-report.json-tiedostoa."
+    Assert-Equal 1 $global:AndroidProjectCheckLastExitCode "Epaonnistunut OWASP-ajo pitaa palauttaa virheena."
+}
+finally {
+    if (Test-Path -LiteralPath $staleDependencyCheckReportRoot) {
+        $resolvedTempRootBase = (Resolve-Path -LiteralPath $tempRootBase).Path
+        $resolvedStaleDependencyCheckReportRoot = (Resolve-Path -LiteralPath $staleDependencyCheckReportRoot).Path
+        Assert-True ($resolvedStaleDependencyCheckReportRoot.StartsWith($resolvedTempRootBase, [System.StringComparison]::OrdinalIgnoreCase)) "Valiaikainen testihakemisto ei ole temp-hakemiston alla."
+        Remove-Item -LiteralPath $resolvedStaleDependencyCheckReportRoot -Recurse -Force
+    }
+}
+
+$tempRootBase = [System.IO.Path]::GetTempPath()
+$highRiskLintRoot = Join-Path $tempRootBase "android-check-high-risk-lint-$([guid]::NewGuid().ToString('N'))"
+try {
+    New-Item -ItemType Directory -Force -Path (Join-Path $highRiskLintRoot "app") | Out-Null
+    Set-Content -LiteralPath (Join-Path $highRiskLintRoot "settings.gradle.kts") -Encoding utf8 -Value 'pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }'
+    Set-Content -LiteralPath (Join-Path $highRiskLintRoot "app\build.gradle.kts") -Encoding utf8 -Value ''
+    Set-Content -LiteralPath (Join-Path $highRiskLintRoot "gradlew.bat") -Encoding ascii -Value @(
+        '@echo off',
+        'mkdir "%~dp0app\build\reports" 2>nul',
+        'echo C:\fake\app\src\main\AndroidManifest.xml: Warning: Backup rules are missing [DataExtractionRules]>"%~dp0app\build\reports\lint-results-debug.txt"',
+        'echo 0 errors, 1 warnings>>"%~dp0app\build\reports\lint-results-debug.txt"',
+        'echo task=%*',
+        'exit /b 0'
+    )
+
+    Invoke-AndroidProjectCheck -Command "lint-check" -Root $highRiskLintRoot 6>&1 | Out-Null
+    $highRiskLintReportPath = Join-Path $highRiskLintRoot "reports\lint.txt"
+    Assert-True (Test-Path -LiteralPath $highRiskLintReportPath) "lint-check ei kirjoita Android lint -raporttia."
+    $highRiskLintReport = Get-Content -Raw -LiteralPath $highRiskLintReportPath
+    Assert-True ($highRiskLintReport -match "Android lint text report") "lint-check ei liita Android lintin tekstiraporttia wrapper-raporttiin."
+    Assert-True ($highRiskLintReport -match "DataExtractionRules") "lint-check ei nayta korkean riskin lint-ID:ta raportissa."
+    Assert-Equal 1 $global:AndroidProjectCheckLastExitCode "lint-check ei palauta virhetta korkean riskin lint-loydoksesta."
+}
+finally {
+    if (Test-Path -LiteralPath $highRiskLintRoot) {
+        $resolvedTempRootBase = (Resolve-Path -LiteralPath $tempRootBase).Path
+        $resolvedHighRiskLintRoot = (Resolve-Path -LiteralPath $highRiskLintRoot).Path
+        Assert-True ($resolvedHighRiskLintRoot.StartsWith($resolvedTempRootBase, [System.StringComparison]::OrdinalIgnoreCase)) "Valiaikainen testihakemisto ei ole temp-hakemiston alla."
+        Remove-Item -LiteralPath $resolvedHighRiskLintRoot -Recurse -Force
+    }
+}
+
+$tempRootBase = [System.IO.Path]::GetTempPath()
+$googleSecurityLintRoot = Join-Path $tempRootBase "android-check-google-security-lint-$([guid]::NewGuid().ToString('N'))"
+try {
+    New-Item -ItemType Directory -Force -Path (Join-Path $googleSecurityLintRoot "app") | Out-Null
+    Set-Content -LiteralPath (Join-Path $googleSecurityLintRoot "settings.gradle.kts") -Encoding utf8 -Value 'pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }'
+    Set-Content -LiteralPath (Join-Path $googleSecurityLintRoot "app\build.gradle.kts") -Encoding utf8 -Value 'dependencies { lintChecks("com.android.security.lint:lint:1.0.4") }'
+    Set-Content -LiteralPath (Join-Path $googleSecurityLintRoot "gradlew.bat") -Encoding ascii -Value @(
+        '@echo off',
+        'mkdir "%~dp0app\build\reports" 2>nul',
+        'echo C:\fake\app\src\main\AndroidManifest.xml:12: Warning: Legacy external storage is enabled [InsecureLegacyExternalStorage]>"%~dp0app\build\reports\lint-results-debug.txt"',
+        'echo 0 errors, 1 warnings>>"%~dp0app\build\reports\lint-results-debug.txt"',
+        'echo task=%*',
+        'exit /b 0'
+    )
+
+    Invoke-AndroidProjectCheck -Command "google-android-security" -Root $googleSecurityLintRoot 6>&1 | Out-Null
+    $googleSecurityLintReportPath = Join-Path $googleSecurityLintRoot "reports\google-android-security.txt"
+    Assert-True (Test-Path -LiteralPath $googleSecurityLintReportPath) "google-android-security ei kirjoita raporttia."
+    $googleSecurityLintReport = Get-Content -Raw -LiteralPath $googleSecurityLintReportPath
+    Assert-True ($googleSecurityLintReport -match "InsecureLegacyExternalStorage") "google-android-security ei nayta Google security lint -ID:ta raportissa."
+    Assert-Equal 1 $global:AndroidProjectCheckLastExitCode "google-android-security ei palauta virhetta Google security lint -loydoksesta."
+}
+finally {
+    if (Test-Path -LiteralPath $googleSecurityLintRoot) {
+        $resolvedTempRootBase = (Resolve-Path -LiteralPath $tempRootBase).Path
+        $resolvedGoogleSecurityLintRoot = (Resolve-Path -LiteralPath $googleSecurityLintRoot).Path
+        Assert-True ($resolvedGoogleSecurityLintRoot.StartsWith($resolvedTempRootBase, [System.StringComparison]::OrdinalIgnoreCase)) "Valiaikainen testihakemisto ei ole temp-hakemiston alla."
+        Remove-Item -LiteralPath $resolvedGoogleSecurityLintRoot -Recurse -Force
+    }
+}
+
+foreach ($root in $projectRoots) {
+    $nestedRoot = Join-Path $root "app\src"
+    $resolved = Invoke-AndroidProjectCheck -Command "lint-check" -Root $nestedRoot -ResolveOnly
+    Assert-Equal $root $resolved "$root ei resolvoidu oikein sisaisesta hakemistosta."
+
+    foreach ($wrapperName in $wrapperNames) {
+        $wrapperPath = Join-Path $root "tools\$wrapperName.ps1"
+        Assert-True (Test-Path -LiteralPath $wrapperPath) "$wrapperPath puuttuu."
+    }
+
+    foreach ($wrapperName in $removedWrapperNames) {
+        $wrapperPath = Join-Path $root "tools\$wrapperName.ps1"
+        Assert-True (-not (Test-Path -LiteralPath $wrapperPath)) "$wrapperPath ei saa olla kaytossa; kayta kaksikirjaimista wrapperia."
+    }
+
+    $plan = Invoke-AndroidProjectCheck -Command "security-check" -Root $root -PlanOnly -Full 6>&1 | Out-String
+    Assert-True ($plan -match "dependency-check") "$root security-check -Full ei sisalla dependency-checkia."
+    Assert-True ($plan -match "secret-scan") "$root security-check -Full ei sisalla secret-scania."
+    Assert-True ($plan -match "android-check") "$root security-check -Full ei sisalla android-checkia."
+}
+
+Assert-True ($moduleSource -match "Resolve-OsvScannerExecutable") "OSV-resoluutio ei tue projektikohtaista tyokalua."
+Assert-True ($moduleSource -match "android-check-tools") "OSV-tyokalua ei asenneta projektikohtaiseen .gradle-hakemistoon."
+Assert-True ($moduleSource -match "api.github.com/repos/google/osv-scanner/releases/latest") "OSV-resoluutio ei hae uusinta releasea GitHubista."
+Assert-True ($moduleSource -match "Test-OsvFilteredPackageLine") "OSV:n filtered package -rivit eivat suodatu terminaalista."
+Assert-True ($moduleSource -match "Invoke-OsvNativeReport") "OSV-ajo ei kaappaa stdout/stderr-virtoja puhtaana tekstina."
+Assert-True ($moduleSource -match "OSV-yhteenveto") "OSV-ajo ei kirjoita JSON-pohjaista yhteenvetoa."
+Assert-True ($moduleSource -match "Test-OsvConfigHasBroadPackageIgnore") "OSV-konfigin liian laajaa package-ignorea ei tunnisteta."
+Assert-True ($moduleSource.Contains('"--experimental-exclude", ".worktrees"')) "OSV-ajo ei rajaa projektin paikallisia worktree-hakemistoja."
+Assert-True ($moduleSource.Contains('"--experimental-exclude", "caches"')) "OSV-ajo ei rajaa projektin paikallista caches-hakemistoa."
+Assert-True ($moduleSource -match "Resolve-GitleaksExecutable") "Gitleaks-resoluutio ei tue projektikohtaista tyokalua."
+Assert-True ($moduleSource -match "Resolve-TruffleHogExecutable") "TruffleHog-resoluutio ei tue projektikohtaista tyokalua."
+Assert-True ($moduleSource -match 'api.github.com/repos/\$Repository/releases/latest') "Secret scan -tyokalut eivat hae uusinta releasea GitHubista."
+Assert-True ($moduleSource -match "Confirm-ReleaseAssetChecksum") "Secret scan -tyokalataukset eivat tarkista SHA256-summaa."
+Assert-True ($moduleSource -match "Resolve-PmdExecutable") "PMD-resoluutio ei tue projektikohtaista tyokalua."
+Assert-True ($moduleSource -match "api.github.com/repos/pmd/pmd/releases/latest") "PMD-resoluutio ei hae uusinta releasea GitHubista."
+Assert-True ($moduleSource -match "Confirm-GitHubReleaseAssetDigest") "PMD-lataus ei tarkista GitHubin SHA256-digestia."
+Assert-True ($moduleSource -match "Get-SecretScanExcludePatterns") "Secret scan ei rajaa generoitujen hakemistojen kohinaa."
+Assert-True ($moduleSource.Contains('(^|[\\/])caches([\\/]|$)')) "Secret scan ei rajaa projektin paikallista caches-hakemistoa."
+Assert-True ($moduleSource.Contains('(^|[\\/])jdks([\\/]|$)')) "Secret scan ei rajaa projektin paikallista jdks-toolchain-hakemistoa."
+Assert-True ($moduleSource -match "debug\\.credentials\\.properties") "Secret scan ei rajaa paikallisia debug-credentialeja."
+Assert-True ($moduleSource -match "google-services\\.json") "Secret scan ei rajaa Firebase-konfiguraatiota."
+
+Assert-Equal $wrapperNames.Count (@($wrapperNames | Sort-Object -Unique).Count) "Komentolyhenteissa on duplikaatti."
+$planTestRoot = "C:\Dev\dBcheck"
+foreach ($commandName in @("pmd-check", "compose-stability", "compose-rules", "google-android-security")) {
+    $plan = Invoke-AndroidProjectCheck -Command $commandName -Root $planTestRoot -PlanOnly 6>&1 | Out-String
+    Assert-True (-not [string]::IsNullOrWhiteSpace($plan)) "$commandName ei tuota ajosuunnitelmaa."
+}
+
+$extraPlan = Invoke-AndroidProjectCheck -Command "pmd-check" -Root $planTestRoot -PlanOnly 6>&1 | Out-String
+Assert-True ($extraPlan -match "PMD CPD") "pmd-check ei sisalla PMD CPD -ajoa."
+
+$composeStabilityPlan = Invoke-AndroidProjectCheck -Command "compose-stability" -Root $planTestRoot -PlanOnly 6>&1 | Out-String
+Assert-True ($composeStabilityPlan -match "stabilityCheck") "compose-stability ei sisalla stabilityCheck-ajoa."
+
+$composeRulesPlan = Invoke-AndroidProjectCheck -Command "compose-rules" -Root $planTestRoot -PlanOnly 6>&1 | Out-String
+Assert-True ($composeRulesPlan -match "ktlint|detekt") "compose-rules ei aja ktlint/detekt-polkuja."
+
+$googleSecurityPlan = Invoke-AndroidProjectCheck -Command "google-android-security" -Root $planTestRoot -PlanOnly 6>&1 | Out-String
+Assert-True ($googleSecurityPlan -match "Android Lint") "google-android-security ei aja Android Lintia."
+
+$tempRootBase = [System.IO.Path]::GetTempPath()
+$missingStabilityRoot = Join-Path $tempRootBase "android-check-missing-stability-$([guid]::NewGuid().ToString('N'))"
+try {
+    New-Item -ItemType Directory -Force -Path (Join-Path $missingStabilityRoot "app") | Out-Null
+    Set-Content -LiteralPath (Join-Path $missingStabilityRoot "settings.gradle.kts") -Encoding utf8 -Value 'pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }'
+    Set-Content -LiteralPath (Join-Path $missingStabilityRoot "app\build.gradle.kts") -Encoding utf8 -Value ''
+    Set-Content -LiteralPath (Join-Path $missingStabilityRoot "gradlew.bat") -Encoding utf8 -Value ''
+
+    $composeStabilityMissingConfig = Invoke-AndroidProjectCheck -Command "compose-stability" -Root $missingStabilityRoot 6>&1 | Out-String
+    Assert-True ($composeStabilityMissingConfig -match "Compose Stability Analyzer Gradle -pluginia ei ole konfiguroitu") "compose-stability ei raportoi puuttuvaa pluginia selkeasti."
+}
+finally {
+    if (Test-Path -LiteralPath $missingStabilityRoot) {
+        $resolvedTempRootBase = (Resolve-Path -LiteralPath $tempRootBase).Path
+        $resolvedMissingStabilityRoot = (Resolve-Path -LiteralPath $missingStabilityRoot).Path
+        Assert-True ($resolvedMissingStabilityRoot.StartsWith($resolvedTempRootBase, [System.StringComparison]::OrdinalIgnoreCase)) "Valiaikainen testihakemisto ei ole temp-hakemiston alla."
+        Remove-Item -LiteralPath $resolvedMissingStabilityRoot -Recurse -Force
+    }
+}
+
+$tempRootBase = [System.IO.Path]::GetTempPath()
+$broadOsvRoot = Join-Path $tempRootBase "android-check-broad-osv-$([guid]::NewGuid().ToString('N'))"
+try {
+    New-Item -ItemType Directory -Force -Path (Join-Path $broadOsvRoot "gradle") | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $broadOsvRoot "app") | Out-Null
+    Set-Content -LiteralPath (Join-Path $broadOsvRoot "settings.gradle.kts") -Encoding utf8 -Value 'pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }'
+    Set-Content -LiteralPath (Join-Path $broadOsvRoot "app\build.gradle.kts") -Encoding utf8 -Value ''
+    Set-Content -LiteralPath (Join-Path $broadOsvRoot "gradlew.bat") -Encoding utf8 -Value ''
+    Set-Content -LiteralPath (Join-Path $broadOsvRoot "gradle\osv-scanner.toml") -Encoding utf8 -Value @(
+        '[[PackageOverrides]]',
+        'ecosystem = "Maven"',
+        'ignore = true'
+    )
+
+    Invoke-AndroidProjectCheck -Command "osv-scan" -Root $broadOsvRoot 6>&1 | Out-Null
+    $broadOsvReportPath = Join-Path $broadOsvRoot "reports\osv.txt"
+    Assert-True (Test-Path -LiteralPath $broadOsvReportPath) "osv-scan ei kirjoita raporttia liian laajasta Maven-ignoreesta."
+    $broadOsvReport = Get-Content -Raw -LiteralPath $broadOsvReportPath
+    Assert-True ($broadOsvReport -match "liian laajan") "osv-scan ei pysahdy liian laajaan Maven-ignoreen."
+    Assert-Equal 1 $global:AndroidProjectCheckLastExitCode "osv-scan ei palauta virhetta liian laajasta Maven-ignoresta."
+}
+finally {
+    if (Test-Path -LiteralPath $broadOsvRoot) {
+        $resolvedTempRootBase = (Resolve-Path -LiteralPath $tempRootBase).Path
+        $resolvedBroadOsvRoot = (Resolve-Path -LiteralPath $broadOsvRoot).Path
+        Assert-True ($resolvedBroadOsvRoot.StartsWith($resolvedTempRootBase, [System.StringComparison]::OrdinalIgnoreCase)) "Valiaikainen testihakemisto ei ole temp-hakemiston alla."
+        Remove-Item -LiteralPath $resolvedBroadOsvRoot -Recurse -Force
+    }
+}
+
+$profile = Get-Content -Raw -LiteralPath $profilePath
+foreach ($functionName in @("lc", "sc", "ac", "dc", "ss", "ds", "ms", "os", "ql", "db", "pc", "cs", "cr", "ga", "sentry", "lint-check", "security-check", "android-check", "dependency-check", "secret-scan", "deep-sec", "mobsf-scan", "osv-scan", "codeql-check", "dependabot-check", "pmd-check", "compose-stability", "compose-rules", "google-android-security", "sentry-check")) {
+    Assert-True ($profile -match "function\s+$([regex]::Escape($functionName))\b") "PowerShell-profiilista puuttuu funktio $functionName."
+}
+Assert-True ($profile -match 'Resolve-ProjectCheckScript "lc"') "lint-check/lc ei ohjaa kaksikirjaimiseen lc.ps1-skriptiin."
+Assert-True ($profile -match 'Resolve-ProjectCheckScript "sc"') "security-check/sc ei ohjaa kaksikirjaimiseen sc.ps1-skriptiin."
+Assert-True ($profile -match 'Resolve-ProjectCheckScript "pc"') "pmd-check/pc ei ohjaa pc.ps1-skriptiin."
+Assert-True ($profile -match 'Resolve-ProjectCheckScript "cs"') "compose-stability/cs ei ohjaa cs.ps1-skriptiin."
+Assert-True ($profile -match 'Resolve-ProjectCheckScript "cr"') "compose-rules/cr ei ohjaa cr.ps1-skriptiin."
+Assert-True ($profile -match 'Resolve-ProjectCheckScript "ga"') "google-android-security/ga ei ohjaa ga.ps1-skriptiin."
+Assert-True ($profile -match 'Resolve-ProjectCheckScript "sentry"') "sentry-check/sentry ei ohjaa sentry.ps1-skriptiin."
+Assert-True ($profile -match "Alias:ac") "PowerShell-profiili ei poista vanhaa ac-aliasta."
+
+$regressionFailures = [System.Collections.Generic.List[string]]::new()
+function Assert-Regression {
+    param(
+        [Parameter(Mandatory)][bool]$Condition,
+        [Parameter(Mandatory)][string]$Message
+    )
+
+    if (-not $Condition) {
+        $regressionFailures.Add($Message)
+    }
+}
+
+$semgrepStart = $moduleSource.IndexOf("function Invoke-SemgrepScan")
+$projectSemgrepStart = $moduleSource.IndexOf("function Invoke-ProjectSemgrep")
+Assert-Regression ($semgrepStart -ge 0 -and $projectSemgrepStart -gt $semgrepStart) "Invoke-SemgrepScan-lohkoa ei loytynyt."
+if ($semgrepStart -ge 0 -and $projectSemgrepStart -gt $semgrepStart) {
+    $semgrepSource = $moduleSource.Substring($semgrepStart, $projectSemgrepStart - $semgrepStart)
+    Assert-Regression ($semgrepSource.Contains('"--error"')) "Semgrep-loydosten pitaa palauttaa virhe --error-valitsimella."
+    Assert-Regression ($semgrepSource.Contains('"--strict"')) "Semgrep-konfiguraatiovirheiden pitaa palauttaa virhe --strict-valitsimella."
+    Assert-Regression ($semgrepSource -match "semgrepSummary\.FindingCount") "Semgrep-JSON-loydokset pitaa varmistaa exit-koodista riippumatta."
+}
+
+$mobSfStart = $moduleSource.IndexOf("function Invoke-MobSfScanCommand")
+$deepSecStart = $moduleSource.IndexOf("function Invoke-DeepSecCommand")
+Assert-Regression ($mobSfStart -ge 0 -and $deepSecStart -gt $mobSfStart) "Invoke-MobSfScanCommand-lohkoa ei loytynyt."
+if ($mobSfStart -ge 0 -and $deepSecStart -gt $mobSfStart) {
+    $mobSfSource = $moduleSource.Substring($mobSfStart, $deepSecStart - $mobSfStart)
+    Assert-Regression ($mobSfSource.Contains('"--exit-warning"')) "MobSFscan-loydosten pitaa palauttaa virhe --exit-warning-valitsimella."
+    Assert-Regression ($mobSfSource -match "mobSfSummary\.FindingCount") "MobSFscan-JSON-loydokset pitaa varmistaa exit-koodista riippumatta."
+}
+Assert-Regression ($owaspSource -match "missingReportCode") "Puuttuvan OWASP JSON -raportin pitaa muuttaa onnistunutkin tyokalukoodi virheeksi."
+if ($deepSecStart -ge 0) {
+    $androidCheckStart = $moduleSource.IndexOf("function Invoke-AndroidCheckCommand")
+    if ($androidCheckStart -gt $deepSecStart) {
+        $deepSecSource = $moduleSource.Substring($deepSecStart, $androidCheckStart - $deepSecStart)
+        Assert-Regression ($deepSecSource -match "existing analyses") "DeepSec-raportin pitaa kertoa, kun aiemmat analyysit kaytetaan uudelleen."
+    }
+}
+
+$summaryStart = $moduleSource.IndexOf("function Write-CheckSummary")
+$invokeStart = $moduleSource.IndexOf("function Invoke-AndroidProjectCheck")
+Assert-Regression ($summaryStart -ge 0 -and $invokeStart -gt $summaryStart) "Write-CheckSummary-lohkoa ei loytynyt."
+if ($summaryStart -ge 0 -and $invokeStart -gt $summaryStart) {
+    $summarySource = $moduleSource.Substring($summaryStart, $invokeStart - $summaryStart)
+    Assert-Regression ($summarySource -match 'if \(\$result\.Skipped -and \$exitCode -eq 0\)') "SKIPPED-tarkistus ei saa jattaa kokonaisajoa onnistuneeksi."
+}
+
+$codeQlStart = $moduleSource.IndexOf("function Invoke-CodeQlCheckCommand")
+$dependabotStart = $moduleSource.IndexOf("function Invoke-DependabotCheckCommand")
+Assert-Regression ($codeQlStart -ge 0 -and $dependabotStart -gt $codeQlStart) "Invoke-CodeQlCheckCommand-lohkoa ei loytynyt."
+if ($codeQlStart -ge 0 -and $dependabotStart -gt $codeQlStart) {
+    $codeQlSource = $moduleSource.Substring($codeQlStart, $dependabotStart - $codeQlStart)
+    Assert-Regression ($codeQlSource -match "codeql[.]yaml") "CodeQL-tarkistuksen pitaa tunnistaa myos codeql.yaml-workflow."
+    Assert-Regression ($codeQlSource.Contains('"--commit"')) "CodeQL-tarkistus pitaa rajata nykyiseen commit-SHA:han."
+    Assert-Regression ($codeQlSource -match "headSha") "CodeQL-tuloksen SHA pitaa tarkistaa."
+    Assert-Regression ($codeQlSource -match "status.+porcelain") "CodeQL-tarkistuksen pitaa tunnistaa likainen paikallinen tyopuu."
+}
+if ($dependabotStart -ge 0) {
+    $securityCheckStart = $moduleSource.IndexOf("function Invoke-SecurityCheckCommand")
+    if ($securityCheckStart -gt $dependabotStart) {
+        $dependabotSource = $moduleSource.Substring($dependabotStart, $securityCheckStart - $dependabotStart)
+        Assert-Regression ($dependabotSource.Contains('"--paginate"')) "Dependabot-alerttien kaikki sivut pitaa hakea."
+        Assert-Regression ($dependabotSource.Contains('"--slurp"')) "Dependabot-alerttien sivut pitaa yhdistaa JSON-taulukoksi."
+    }
+}
+Assert-Regression ($moduleSource -notmatch 'stability-analyzer.+version = `?"0[.]8[.]0') "Compose Stability Analyzer -ohjeessa ei saa olla vanhentunutta 0.8.0-versiota."
+Assert-Regression ($moduleSource -notmatch 'compose[.]rules.+0[.]5[.]8') "Compose Rules -ohjeessa ei saa olla vanhentunutta 0.5.8-versiota."
+
+$tempRootBase = [System.IO.Path]::GetTempPath()
+$customModuleRoot = Join-Path $tempRootBase "android-check-custom-module-$([guid]::NewGuid().ToString('N'))"
+$customToolRoot = Join-Path $tempRootBase "android-check-custom-tools-$([guid]::NewGuid().ToString('N'))"
+$previousPath = [Environment]::GetEnvironmentVariable("PATH", "Process")
+$previousPmdTestLog = [Environment]::GetEnvironmentVariable("PMD_TEST_LOG", "Process")
+try {
+    New-Item -ItemType Directory -Force -Path (Join-Path $customModuleRoot "mobile\src\main\java") | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $customModuleRoot "mobile\src\main\kotlin") | Out-Null
+    New-Item -ItemType Directory -Force -Path $customToolRoot | Out-Null
+    Set-Content -LiteralPath (Join-Path $customModuleRoot "settings.gradle") -Encoding utf8 -Value "include ':mobile'"
+    Set-Content -LiteralPath (Join-Path $customModuleRoot "mobile\build.gradle") -Encoding utf8 -Value "plugins { id 'com.android.application' }"
+    Set-Content -LiteralPath (Join-Path $customModuleRoot "mobile\src\main\java\Example.java") -Encoding utf8 -Value "class Example {}"
+    Set-Content -LiteralPath (Join-Path $customModuleRoot "mobile\src\main\kotlin\Example.kt") -Encoding utf8 -Value "class Example"
+    Set-Content -LiteralPath (Join-Path $customModuleRoot "gradlew.bat") -Encoding ascii -Value @(
+        '@echo off',
+        'echo %*>>"%~dp0gradle-args.txt"',
+        'exit /b 0'
+    )
+    Set-Content -LiteralPath (Join-Path $customToolRoot "pmd.cmd") -Encoding ascii -Value @(
+        '@echo off',
+        'echo %*>>"%PMD_TEST_LOG%"',
+        'exit /b 0'
+    )
+
+    [Environment]::SetEnvironmentVariable("PATH", "$customToolRoot;$previousPath", "Process")
+    [Environment]::SetEnvironmentVariable("PMD_TEST_LOG", (Join-Path $customModuleRoot "pmd-args.txt"), "Process")
+
+    $resolvedCustomModuleRoot = Invoke-AndroidProjectCheck -Command "lint-check" -Root (Join-Path $customModuleRoot "mobile\src") -ResolveOnly
+    Assert-Regression ($resolvedCustomModuleRoot -eq $customModuleRoot) "Groovy DSL -projektijuurta ei tunnisteta mukautetusta moduulista."
+
+    Invoke-AndroidProjectCheck -Command "lint-check" -Root $customModuleRoot 6>&1 | Out-Null
+    $gradleArgsPath = Join-Path $customModuleRoot "gradle-args.txt"
+    $gradleArgs = if (Test-Path -LiteralPath $gradleArgsPath) { Get-Content -Raw -LiteralPath $gradleArgsPath } else { "" }
+    Assert-Regression ($gradleArgs -match ":mobile:ktlintCheck") "lint-check ei kayta loydetyn sovellusmoduulin ktlint-tehtavaa."
+    Assert-Regression ($gradleArgs -match ":mobile:detekt") "lint-check ei kayta loydetyn sovellusmoduulin detekt-tehtavaa."
+    Assert-Regression ($gradleArgs -match ":mobile:lint") "lint-check ei kayta loydetyn sovellusmoduulin lint-tehtavaa."
+
+    Invoke-AndroidProjectCheck -Command "pmd-check" -Root $customModuleRoot 6>&1 | Out-Null
+    $pmdArgsPath = Join-Path $customModuleRoot "pmd-args.txt"
+    $pmdArgs = if (Test-Path -LiteralPath $pmdArgsPath) { Get-Content -LiteralPath $pmdArgsPath } else { @() }
+    Assert-Regression (@($pmdArgs | Where-Object { $_ -match "--language kotlin" }).Count -eq 1) "PMD CPD ei aja Kotlin-tiedostoja erillisella kieliajolla."
+    Assert-Regression (@($pmdArgs | Where-Object { $_ -match "--language java" }).Count -eq 1) "PMD CPD ei aja Java-tiedostoja erillisella kieliajolla."
+    Assert-Regression (($pmdArgs -join "`n") -match "mobile[\\/]src[\\/]main") "PMD CPD ei skannaa mukautetun sovellusmoduulin lahteita."
+}
+catch {
+    $regressionFailures.Add("Mukautetun Android-moduulin regressiotesti epaonnistui: $($_.Exception.Message)")
+}
+finally {
+    [Environment]::SetEnvironmentVariable("PATH", $previousPath, "Process")
+    [Environment]::SetEnvironmentVariable("PMD_TEST_LOG", $previousPmdTestLog, "Process")
+    foreach ($path in @($customModuleRoot, $customToolRoot)) {
+        if (Test-Path -LiteralPath $path) {
+            $resolvedTempRootBase = (Resolve-Path -LiteralPath $tempRootBase).Path
+            $resolvedPath = (Resolve-Path -LiteralPath $path).Path
+            Assert-True ($resolvedPath.StartsWith($resolvedTempRootBase, [System.StringComparison]::OrdinalIgnoreCase)) "Valiaikainen testihakemisto ei ole temp-hakemiston alla."
+            Remove-Item -LiteralPath $resolvedPath -Recurse -Force
+        }
+    }
+}
+
+$tempRootBase = [System.IO.Path]::GetTempPath()
+$advisoryLintRoot = Join-Path $tempRootBase "android-check-advisory-lint-$([guid]::NewGuid().ToString('N'))"
+try {
+    New-Item -ItemType Directory -Force -Path (Join-Path $advisoryLintRoot "app") | Out-Null
+    Set-Content -LiteralPath (Join-Path $advisoryLintRoot "settings.gradle.kts") -Encoding utf8 -Value 'include(":app")'
+    Set-Content -LiteralPath (Join-Path $advisoryLintRoot "app\build.gradle.kts") -Encoding utf8 -Value ''
+    Set-Content -LiteralPath (Join-Path $advisoryLintRoot "gradlew.bat") -Encoding ascii -Value @(
+        '@echo off',
+        'echo %* | findstr /c:":app:lint" >nul',
+        'if %errorlevel%==0 (',
+        '  mkdir "%~dp0app\build\reports" 2>nul',
+        '  echo C:\fake\app\src\main\res\values\strings.xml: Warning: Use plurals [PluralsCandidate]>"%~dp0app\build\reports\lint-results-debug.txt"',
+        '  echo 0 errors, 1 warnings>>"%~dp0app\build\reports\lint-results-debug.txt"',
+        ')',
+        'exit /b 0'
+    )
+
+    $advisorySummary = Invoke-AndroidProjectCheck -Command "lint-check" -Root $advisoryLintRoot 6>&1 | Out-String
+    Assert-Regression ($advisorySummary -match "android lint: WARNINGS \(1\)") "Ei-blokkaavat Android Lint -loydokset pitaa erottaa OK-tilasta."
+    Assert-Regression ($global:AndroidProjectCheckLastExitCode -eq 0) "Ei-blokkaavat Android Lint -varoitukset eivat saa muuttaa exit-koodia."
+}
+catch {
+    $regressionFailures.Add("Android Lint -varoitusyhteenvedon regressiotesti epaonnistui: $($_.Exception.Message)")
+}
+finally {
+    if (Test-Path -LiteralPath $advisoryLintRoot) {
+        $resolvedTempRootBase = (Resolve-Path -LiteralPath $tempRootBase).Path
+        $resolvedAdvisoryLintRoot = (Resolve-Path -LiteralPath $advisoryLintRoot).Path
+        Assert-True ($resolvedAdvisoryLintRoot.StartsWith($resolvedTempRootBase, [System.StringComparison]::OrdinalIgnoreCase)) "Valiaikainen testihakemisto ei ole temp-hakemiston alla."
+        Remove-Item -LiteralPath $resolvedAdvisoryLintRoot -Recurse -Force
+    }
+}
+
+if ($regressionFailures.Count -gt 0) {
+    throw ("Regressiot puuttuvat:`n- " + ($regressionFailures -join "`n- "))
+}
+
+Write-Output "AndroidProjectChecks.Tests.ps1 OK"
