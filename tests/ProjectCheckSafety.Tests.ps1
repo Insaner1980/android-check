@@ -173,7 +173,7 @@ try {
     $truffleScript = Join-Path $temporaryRoot "fake-trufflehog.ps1"
     Set-Content -LiteralPath $truffleScript -Encoding utf8 -Value @'
 param(
-    [ValidateSet("Valid", "Malformed", "ToolError")][string]$Mode = "Valid"
+    [ValidateSet("Valid", "Malformed", "ToolError", "CrossField")][string]$Mode = "Valid"
 )
 
 if ($Mode -eq "Malformed") {
@@ -204,6 +204,13 @@ $record = [ordered]@{
             }
         }
     }
+}
+if ($Mode -eq "CrossField") {
+    $record.DetectorName = $env:FIXTURE_SECRET
+    $record.SourceMetadata.Data.Filesystem.file = $env:FIXTURE_SECRET
+    $record.SourceMetadata.Data.Git.file = $env:FIXTURE_SECRET
+    $record.SourceMetadata.Data.Git.commit = $env:FIXTURE_SECRET
+    $record.SourceMetadata.Data["MetadataEcho"] = $env:FIXTURE_SECRET
 }
 $json = $record | ConvertTo-Json -Compress -Depth 20
 [Console]::Out.WriteLine($json)
@@ -281,6 +288,22 @@ exit 183
         -Environment @{ FIXTURE_SECRET = $fixtureSecret } -ToolVersion "3.96.0"
     Assert-Equal "ERROR" $toolErrorOutput.state "TruffleHogin muu työkaluvika ei ole ERROR."
     Assert-Equal 2 $toolErrorOutput.exitCode "TruffleHogin muun työkaluvian exit-koodi ei ole 2."
+
+    $crossFieldStaging = Join-Path $temporaryRoot "reports\.staging\truffle-cross-field"
+    New-Item -ItemType Directory -Force -Path $crossFieldStaging | Out-Null
+    $crossFieldOutput = Invoke-SafeTruffleHogScan `
+        -ProjectRoot $temporaryRoot -StagingRoot $crossFieldStaging -RunId "truffle-cross-field" `
+        -Executable (Get-Command pwsh.exe).Source `
+        -Arguments @("-NoProfile", "-File", $truffleScript, "-Mode", "CrossField") `
+        -Environment @{ FIXTURE_SECRET = $fixtureSecret } -ToolVersion "3.96.0"
+    Assert-Equal "ERROR" $crossFieldOutput.state "Ristikkäiskenttiin kopioitu Raw-salaisuus hyväksyttiin."
+    Assert-Equal 2 $crossFieldOutput.exitCode "Ristikkäiskenttävuoto ei palauttanut ERROR/2:ta."
+    Assert-True (($crossFieldOutput | Out-String) -notmatch [regex]::Escape($fixtureSecret)) "Ristikkäiskenttävuoto näkyy tulosobjektissa."
+    foreach ($file in Get-ChildItem -LiteralPath $crossFieldStaging -Recurse -File -ErrorAction SilentlyContinue) {
+        Assert-True (
+            (Get-Content -Raw -LiteralPath $file.FullName) -notmatch [regex]::Escape($fixtureSecret)
+        ) "Ristikkäiskenttävuoto päätyi tiedostoon $($file.FullName)."
+    }
 
     foreach ($file in Get-ChildItem -LiteralPath $temporaryRoot -Recurse -File) {
         $content = Get-Content -Raw -LiteralPath $file.FullName -ErrorAction SilentlyContinue

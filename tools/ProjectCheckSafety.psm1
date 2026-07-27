@@ -249,17 +249,40 @@ function ConvertFrom-TruffleHogJsonLine {
         $path = [IO.Path]::GetRelativePath($ProjectRoot, $path)
     }
     $path = $path.Replace("\", "/")
-    if ($path -match '(^|/)[.][.](/|$)') {
+    $detector = [string]$record.DetectorName
+    $commit = if ($null -eq $gitSource) { "" } else { [string]$gitSource.commit }
+    $sensitiveValues = @(
+        [string]$record.Raw
+        [string]$record.RawV2
+        [string]$record.Redacted
+    ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+    foreach ($candidate in @($detector, $path, $commit)) {
+        foreach ($sensitiveValue in $sensitiveValues) {
+            if (
+                $candidate.Equals($sensitiveValue, [StringComparison]::Ordinal) -or
+                ($sensitiveValue.Length -ge 4 -and $candidate.Contains($sensitiveValue, [StringComparison]::Ordinal))
+            ) {
+                throw "TRUFFLEHOG_JSON_INVALID"
+            }
+        }
+    }
+    if (
+        $detector -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$' -or
+        $path -match '(^|/)[.]?\.(/|$)' -or
+        $path -match '[\x00-\x1F]' -or
+        -not (Test-PathWithinRoot -Path (Join-Path $ProjectRoot $path) -Root $ProjectRoot) -or
+        (-not [string]::IsNullOrWhiteSpace($commit) -and $commit -notmatch '^[A-Fa-f0-9]{7,64}$')
+    ) {
         throw "TRUFFLEHOG_JSON_INVALID"
     }
 
     return [pscustomobject][ordered]@{
-        detector = [string]$record.DetectorName
+        detector = $detector
         findingId = [guid]::NewGuid().ToString("N")
         path = $path
         line = if ($null -eq $source.PSObject.Properties["line"]) { 0 } else { [int]$source.line }
         verified = [bool]$record.Verified
-        commit = if ($null -eq $gitSource) { "" } else { [string]$gitSource.commit }
+        commit = $commit
     }
 }
 
