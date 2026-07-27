@@ -307,4 +307,178 @@ finally {
     Remove-TestDirectory -Path $processTestRoot
 }
 
+$lifecycleRoot = New-TestDirectory -Name "project-check-lifecycle"
+try {
+    New-Item -ItemType Directory -Path (Join-Path $lifecycleRoot "reports") -Force | Out-Null
+
+    # Rikkoontuminen: kaksi saman projektin ajoa pääsee yhtä aikaa staging-alueelle.
+    $firstRun = Enter-ProjectCheckRun -ProjectRoot $lifecycleRoot
+    try {
+        Assert-Throws `
+            -Script { Enter-ProjectCheckRun -ProjectRoot $lifecycleRoot } `
+            -Pattern "RUN_LOCKED" `
+            -Message "Toista samanaikaista ajoa ei hylätty hallitusti."
+    }
+    finally {
+        Stop-ProjectCheckRun -Context $firstRun
+    }
+
+    $oldLatest = '{"runId":"old-run"}'
+    $oldFlat = "vanha-raportti"
+    Set-Content -LiteralPath (Join-Path $lifecycleRoot "reports\latest.json") -Encoding utf8 -NoNewline -Value $oldLatest
+    Set-Content -LiteralPath (Join-Path $lifecycleRoot "reports\lint.txt") -Encoding utf8 -NoNewline -Value $oldFlat
+
+    # Rikkoontuminen: onnistunut julkaisu jättää uusimman osoittimen viittaamaan puuttuviin ajo- tai flat-tiedostoihin.
+    $successfulRun = Enter-ProjectCheckRun -ProjectRoot $lifecycleRoot
+    $successfulArtifactPath = Join-Path $successfulRun.stagingDirectory "lint-result.json"
+    Set-Content -LiteralPath $successfulArtifactPath -Encoding utf8 -NoNewline -Value '{"findingCount":0}'
+    $successfulManifest = [pscustomobject]@{
+        schemaVersion = 1
+        runId = $successfulRun.runId
+        artifacts = @(
+            [pscustomobject]@{
+                path = "lint-result.json"
+                required = $true
+                format = "json"
+                generatedAt = [datetimeoffset]::UtcNow
+                toolVersion = "1.2.3"
+                expectedToolVersion = "1.2.3"
+                coverage = @(":app/debug/main")
+                expectedCoverage = @(":app/debug/main")
+                compatibilityPath = "reports/lint.txt"
+            }
+        )
+    }
+    $publication = Publish-ProjectCheckRun -Context $successfulRun -Manifest $successfulManifest
+    $completedRunPath = Join-Path $lifecycleRoot "reports\runs\$($successfulRun.runId)"
+    $latest = Get-Content -Raw -LiteralPath (Join-Path $lifecycleRoot "reports\latest.json") | ConvertFrom-Json
+    $publishedManifest = Get-Content -Raw -LiteralPath (Join-Path $completedRunPath "manifest.json") | ConvertFrom-Json
+    Assert-Equal $successfulRun.runId $latest.runId "Uusin osoitin ei viittaa valmistuneeseen ajoon."
+    Assert-True (Test-Path -LiteralPath $completedRunPath -PathType Container) "Valmistunutta ajoa ei julkaistu runs-hakemistoon."
+    Assert-Equal '{"findingCount":0}' (Get-Content -Raw -LiteralPath (Join-Path $lifecycleRoot "reports\lint.txt")) "Flat-yhteensopivuustiedostoa ei korvattu."
+    Assert-Equal "reports/runs/$($successfulRun.runId)/lint-result.json" $publishedManifest.artifacts[0].path "Manifestin raporttipolku ei ole projektisuhteinen."
+    Assert-Equal "PUBLISHED" $publication.state "Julkaisu ei palauttanut valmistunutta tilaa."
+
+    $unrelatedStaging = Join-Path $lifecycleRoot "reports\.staging\unrelated-run"
+    New-Item -ItemType Directory -Path $unrelatedStaging -Force | Out-Null
+    Set-Content -LiteralPath (Join-Path $unrelatedStaging "keep.txt") -Encoding utf8 -Value "säilytä"
+    $latestBeforeFailures = Get-Content -Raw -LiteralPath (Join-Path $lifecycleRoot "reports\latest.json")
+    $flatBeforeFailures = Get-Content -Raw -LiteralPath (Join-Path $lifecycleRoot "reports\lint.txt")
+
+    # Rikkoontuminen: puuttuva pakollinen artefakti julkaisee uuden latest-osoittimen tai muuttaa flat-tiedostoa.
+    $missingRun = Enter-ProjectCheckRun -ProjectRoot $lifecycleRoot
+    $missingManifest = [pscustomobject]@{
+        schemaVersion = 1
+        runId = $missingRun.runId
+        artifacts = @(
+            [pscustomobject]@{
+                path = "missing.json"
+                required = $true
+                format = "json"
+                generatedAt = [datetimeoffset]::UtcNow
+                toolVersion = "1.2.3"
+                expectedToolVersion = "1.2.3"
+                coverage = @(":app/debug/main")
+                expectedCoverage = @(":app/debug/main")
+                compatibilityPath = "reports/lint.txt"
+            }
+        )
+    }
+    Assert-Throws `
+        -Script { Publish-ProjectCheckRun -Context $missingRun -Manifest $missingManifest } `
+        -Pattern "REPORT_MISSING" `
+        -Message "Puuttuva pakollinen artefakti hyväksyttiin."
+    Assert-Equal $latestBeforeFailures (Get-Content -Raw -LiteralPath (Join-Path $lifecycleRoot "reports\latest.json")) "Puuttuva artefakti muutti latest-osoitinta."
+    Assert-Equal $flatBeforeFailures (Get-Content -Raw -LiteralPath (Join-Path $lifecycleRoot "reports\lint.txt")) "Puuttuva artefakti muutti flat-tiedostoa."
+    Assert-True (Test-Path -LiteralPath (Join-Path $unrelatedStaging "keep.txt")) "Epäonnistuminen poisti muun ajon staging-hakemiston."
+    Assert-True (-not (Test-Path -LiteralPath $missingRun.stagingDirectory)) "Epäonnistuminen jätti nykyisen staging-hakemiston."
+
+    # Rikkoontuminen: vanhentunut pakollinen artefakti hyväksytään julkaisuun.
+    $staleRun = Enter-ProjectCheckRun -ProjectRoot $lifecycleRoot
+    $staleArtifactPath = Join-Path $staleRun.stagingDirectory "stale.json"
+    Set-Content -LiteralPath $staleArtifactPath -Encoding utf8 -NoNewline -Value '{"findingCount":0}'
+    (Get-Item -LiteralPath $staleArtifactPath).LastWriteTimeUtc = [datetime]::UtcNow.AddDays(-2)
+    $staleManifest = [pscustomobject]@{
+        schemaVersion = 1
+        runId = $staleRun.runId
+        artifacts = @(
+            [pscustomobject]@{
+                path = "stale.json"
+                required = $true
+                format = "json"
+                generatedAt = [datetimeoffset]::UtcNow.AddDays(-2)
+                toolVersion = "1.2.3"
+                expectedToolVersion = "1.2.3"
+                coverage = @(":app/debug/main")
+                expectedCoverage = @(":app/debug/main")
+            }
+        )
+    }
+    Assert-Throws `
+        -Script { Publish-ProjectCheckRun -Context $staleRun -Manifest $staleManifest } `
+        -Pattern "REPORT_STALE" `
+        -Message "Vanhentunut pakollinen artefakti hyväksyttiin."
+
+    # Rikkoontuminen: virheellinen JSON-artefakti hyväksytään julkaisuun.
+    $malformedRun = Enter-ProjectCheckRun -ProjectRoot $lifecycleRoot
+    Set-Content -LiteralPath (Join-Path $malformedRun.stagingDirectory "malformed.json") -Encoding utf8 -NoNewline -Value '{"findingCount":'
+    $malformedManifest = [pscustomobject]@{
+        schemaVersion = 1
+        runId = $malformedRun.runId
+        artifacts = @(
+            [pscustomobject]@{
+                path = "malformed.json"
+                required = $true
+                format = "json"
+                generatedAt = [datetimeoffset]::UtcNow
+                toolVersion = "1.2.3"
+                expectedToolVersion = "1.2.3"
+                coverage = @(":app/debug/main")
+                expectedCoverage = @(":app/debug/main")
+            }
+        )
+    }
+    Assert-Throws `
+        -Script { Publish-ProjectCheckRun -Context $malformedRun -Manifest $malformedManifest } `
+        -Pattern "REPORT_INVALID" `
+        -Message "Virheellinen JSON-artefakti hyväksyttiin."
+
+    # Rikkoontuminen: peruutettu julkaisu muuttaa aiempaa latest-osoitinta tai flat-tiedostoa.
+    $cancelledRun = Enter-ProjectCheckRun -ProjectRoot $lifecycleRoot
+    Set-Content -LiteralPath (Join-Path $cancelledRun.stagingDirectory "cancelled.json") -Encoding utf8 -NoNewline -Value '{"findingCount":0}'
+    $cancelledManifest = [pscustomobject]@{
+        schemaVersion = 1
+        runId = $cancelledRun.runId
+        artifacts = @(
+            [pscustomobject]@{
+                path = "cancelled.json"
+                required = $true
+                format = "json"
+                generatedAt = [datetimeoffset]::UtcNow
+                toolVersion = "1.2.3"
+                expectedToolVersion = "1.2.3"
+                coverage = @(":app/debug/main")
+                expectedCoverage = @(":app/debug/main")
+                compatibilityPath = "reports/lint.txt"
+            }
+        )
+    }
+    $publishCancellation = [System.Threading.CancellationTokenSource]::new()
+    try {
+        $publishCancellation.Cancel()
+        Assert-Throws `
+            -Script { Publish-ProjectCheckRun -Context $cancelledRun -Manifest $cancelledManifest -CancellationToken $publishCancellation.Token } `
+            -Pattern "CANCELLED" `
+            -Message "Peruutettua julkaisua ei hylätty."
+    }
+    finally {
+        $publishCancellation.Dispose()
+    }
+    Assert-Equal $latestBeforeFailures (Get-Content -Raw -LiteralPath (Join-Path $lifecycleRoot "reports\latest.json")) "Peruutus muutti latest-osoitinta."
+    Assert-Equal $flatBeforeFailures (Get-Content -Raw -LiteralPath (Join-Path $lifecycleRoot "reports\lint.txt")) "Peruutus muutti flat-tiedostoa."
+}
+finally {
+    Remove-TestDirectory -Path $lifecycleRoot
+}
+
 Write-Output "ProjectCheckCore.Tests.ps1 OK"
