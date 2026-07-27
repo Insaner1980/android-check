@@ -50,6 +50,7 @@ function New-FakeInstallation {
     if ($Type -eq 'Android') {
         Copy-Item -LiteralPath $modulePath -Destination (Join-Path $tools.FullName 'ProjectCheckRouting.psm1')
         New-Item -ItemType File -Force -Path (Join-Path $tools.FullName 'ProjectCheckCore.psm1') | Out-Null
+        New-Item -ItemType File -Force -Path (Join-Path $tools.FullName 'ProjectCheckSafety.psm1') | Out-Null
         New-Item -ItemType File -Force -Path (Join-Path $tools.FullName 'AndroidProjectChecks.psm1') | Out-Null
         @'
 param([string]$ProjectCheckCommand, [string]$Root, [Parameter(ValueFromRemainingArguments)]$Remaining)
@@ -291,6 +292,13 @@ try {
     $incompleteRoute = Resolve-ProjectCheckRoute -Root $android -Command 'lc' -AndroidCheckRoot $incompleteInstall -WindowsCheckRoot 'C:\missing'
     Assert-Equal 2 $incompleteRoute.ExitCode 'Backend-moduuleiltaan vajaa Android-check-asennus hyväksyttiin.'
     Assert-Equal 'ANDROID_CHECK_ROOT_INVALID' $incompleteRoute.ReasonCode 'Vajaan asennuksen syykoodi on väärä.'
+
+    $unsafeInstall = Join-Path $fallbackParent 'unsafe-install'
+    New-FakeInstallation -Path $unsafeInstall -Type Android -CapturePath ''
+    Remove-Item -LiteralPath (Join-Path $unsafeInstall 'tools\ProjectCheckSafety.psm1') -Force
+    $unsafeRoute = Resolve-ProjectCheckRoute -Root $android -Command 'lc' -AndroidCheckRoot $unsafeInstall -WindowsCheckRoot 'C:\missing'
+    Assert-Equal 2 $unsafeRoute.ExitCode 'Turvallisuusmoduuliltaan vajaa Android-check-asennus hyväksyttiin.'
+    Assert-Equal 'ANDROID_CHECK_ROOT_INVALID' $unsafeRoute.ReasonCode 'Turvallisuusmoduuliltaan vajaan asennuksen syykoodi on väärä.'
 
     $profileFixture = New-TestDirectory 'routing-profile'
     $tempRoots.Add($profileFixture)

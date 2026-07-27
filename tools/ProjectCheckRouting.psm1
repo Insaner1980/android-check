@@ -67,6 +67,7 @@ function Test-ProjectCheckInstallation {
         @(
             'tools\ProjectCheckRouting.psm1'
             'tools\ProjectCheckCore.psm1'
+            'tools\ProjectCheckSafety.psm1'
             'tools\AndroidProjectChecks.psm1'
             'tools\InvokeProjectCheck.ps1'
         )
