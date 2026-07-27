@@ -283,7 +283,7 @@ exit 183
         Assert-True (($truffleOutput | Out-String) -notmatch [regex]::Escape($forbidden)) "Raaka TruffleHog-arvo päätyi PowerShell-virtaan."
     }
     $safeRecord = (Get-Content -LiteralPath $safeJsonPath | Select-Object -First 1) | ConvertFrom-Json
-    Assert-Equal "detector,findingId,path,line,verified,commit" (($safeRecord.PSObject.Properties.Name) -join ",") "Sanitoidussa JSONL:ssä on ylimääräisiä kenttiä."
+    Assert-Equal "tool,ruleId,detector,findingId,path,key,kind,line,verified,commit" (($safeRecord.PSObject.Properties.Name) -join ",") "Sanitoidussa JSONL:ssä on ylimääräisiä kenttiä."
 
     $truffleStagingB = Join-Path $temporaryRoot "reports\.staging\truffle-run-b"
     New-Item -ItemType Directory -Force -Path $truffleStagingB | Out-Null
@@ -583,15 +583,85 @@ exit 0
     Assert-Equal 0 $LASTEXITCODE "Julkisen ss -History -PlanOnly epäonnistui."
     Assert-True (($entryHistoryPlan | Out-String) -match "main[.][.]HEAD") "Julkinen ss -History ei raportoi commit-aluetta."
 
+    $configurationDirectory = Join-Path $temporaryRoot "config"
+    New-Item -ItemType Directory -Force -Path $configurationDirectory | Out-Null
+    $validFirebaseExceptions |
+        ConvertTo-Json -Depth 20 |
+        Set-Content -LiteralPath (Join-Path $configurationDirectory "check-exceptions.json") -Encoding utf8
+    $allowedFixtureRaw = "allowed-firebase-value-$([guid]::NewGuid().ToString('N'))"
+    $gitleaksFixturePath = Join-Path $temporaryRoot "gitleaks-fixture.json"
+    @(
+        [pscustomobject]@{ RuleID = "firebase.public-identifier"; File = "app/google-services.json"; StartLine = 1; Kind = "PublicFirebaseIdentifier"; Key = "client.project_info.project_id"; Secret = $allowedFixtureRaw }
+        [pscustomobject]@{ RuleID = "private-key"; File = "app/google-services.json"; StartLine = 2; Kind = "PrivateKey"; Key = "client.project_info.project_id" }
+        [pscustomobject]@{ RuleID = "client-secret"; File = "app/google-services.json"; StartLine = 3; Kind = "ClientSecret"; Key = "client.project_info.project_id" }
+        [pscustomobject]@{ RuleID = "service-account"; File = "app/google-services.json"; StartLine = 4; Kind = "ServiceAccount"; Key = "client.project_info.project_id" }
+    ) | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $gitleaksFixturePath -Encoding utf8
+    $semgrepFixturePath = Join-Path $temporaryRoot "semgrep-fixture.json"
+    [pscustomobject]@{
+        results = @(
+            foreach ($fixtureKind in @("PublicFirebaseIdentifier", "PrivateKey", "ClientSecret", "ServiceAccount")) {
+                [pscustomobject]@{
+                    check_id = if ($fixtureKind -eq "PublicFirebaseIdentifier") { "firebase.public-identifier" } else { "secret.$($fixtureKind.ToLowerInvariant())" }
+                    path = "app/google-services.json"
+                    start = [pscustomobject]@{ line = 1 }
+                    extra = [pscustomobject]@{
+                        message = if ($fixtureKind -eq "PublicFirebaseIdentifier") { $allowedFixtureRaw } else { "fixture" }
+                        metadata = [pscustomobject]@{
+                            secretKind = $fixtureKind
+                            secretKey = "client.project_info.project_id"
+                        }
+                    }
+                }
+            }
+        )
+        errors = @()
+    } | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $semgrepFixturePath -Encoding utf8
+    $truffleFixturePath = Join-Path $temporaryRoot "truffle-fixture.jsonl"
+    @("PublicFirebaseIdentifier", "PrivateKey", "ClientSecret", "ServiceAccount") |
+        ForEach-Object {
+            [pscustomobject]@{
+                DetectorName = $_
+                Raw = if ($_ -eq "PublicFirebaseIdentifier") { $allowedFixtureRaw } else { "redacted-fixture-$($_)" }
+                RawV2 = ""
+                Redacted = "***"
+                Verified = $true
+                SourceMetadata = [pscustomobject]@{
+                    Data = [pscustomobject]@{
+                        Filesystem = [pscustomobject]@{
+                            file = "app/google-services.json"
+                            line = 1
+                            kind = $_
+                            key = "client.project_info.project_id"
+                        }
+                    }
+                }
+            } | ConvertTo-Json -Compress -Depth 20
+        } |
+        Set-Content -LiteralPath $truffleFixturePath -Encoding utf8
+
     $secretToolDirectory = Join-Path $temporaryRoot "fake-secret-tools"
     New-Item -ItemType Directory -Force -Path $secretToolDirectory | Out-Null
     Set-Content -LiteralPath (Join-Path $secretToolDirectory "gitleaks.cmd") -Encoding ascii -Value @(
         "@echo off",
-        "exit /b 0"
+        "if not defined GITLEAKS_FIXTURE_JSON exit /b 0",
+        ":args",
+        "if ""%~1""=="""" goto done",
+        "if ""%~1""==""--report-path"" copy /y ""%GITLEAKS_FIXTURE_JSON%"" ""%~2"" >nul",
+        "shift",
+        "goto args",
+        ":done",
+        "exit /b 1"
     )
     Set-Content -LiteralPath (Join-Path $secretToolDirectory "semgrep.cmd") -Encoding ascii -Value @(
         "@echo off",
-        "exit /b 0"
+        "if not defined SEMGREP_FIXTURE_JSON exit /b 0",
+        ":args",
+        "if ""%~1""=="""" goto done",
+        "if ""%~1""==""--output"" copy /y ""%SEMGREP_FIXTURE_JSON%"" ""%~2"" >nul",
+        "shift",
+        "goto args",
+        ":done",
+        "exit /b 1"
     )
     $pwshExecutable = (Get-Command pwsh.exe).Source
     $gitExecutable = (Get-Command git.exe).Source
@@ -600,6 +670,9 @@ exit 0
     $originalTruffleExecutable = $env:ANDROID_CHECK_TRUFFLEHOG_EXECUTABLE
     $originalTruffleMarker = $env:TRUFFLEHOG_SCAN_MARKER
     $originalTruffleVersion = $env:TRUFFLEHOG_FAKE_VERSION
+    $originalGitleaksFixture = $env:GITLEAKS_FIXTURE_JSON
+    $originalSemgrepFixture = $env:SEMGREP_FIXTURE_JSON
+    $originalTruffleFixture = $env:TRUFFLEHOG_FIXTURE_JSONL
     try {
         $env:PATH = "$secretToolDirectory;$gitDirectory;$env:SystemRoot\System32"
         $env:ANDROID_CHECK_TRUFFLEHOG_EXECUTABLE = $null
@@ -621,6 +694,10 @@ if ($Remaining -contains "--version") {
     exit 0
 }
 $Remaining | ConvertTo-Json -Compress | Set-Content -LiteralPath $env:TRUFFLEHOG_SCAN_MARKER -Encoding utf8
+if (-not [string]::IsNullOrWhiteSpace($env:TRUFFLEHOG_FIXTURE_JSONL)) {
+    Get-Content -LiteralPath $env:TRUFFLEHOG_FIXTURE_JSONL
+    exit 183
+}
 exit 0
 '@
         $env:ANDROID_CHECK_TRUFFLEHOG_EXECUTABLE = $truffleVersionScript
@@ -666,12 +743,44 @@ exit 0
             -History -CommitRange "missing-ref..$rangeEnd" 2>&1
         Assert-Equal 2 $LASTEXITCODE "Puuttuva history-ref ei palauttanut ERROR/2:ta."
         Assert-True (-not (Test-Path -LiteralPath $truffleScanMarker)) "Puuttuva history-ref käynnisti TruffleHogin."
+
+        $env:GITLEAKS_FIXTURE_JSON = $gitleaksFixturePath
+        $env:SEMGREP_FIXTURE_JSON = $semgrepFixturePath
+        $env:TRUFFLEHOG_FIXTURE_JSONL = $truffleFixturePath
+        $exceptionIntegrationOutput = & $pwshExecutable -NoProfile -File $entryPoint `
+            -ProjectCheckCommand "secret-scan" -Root $temporaryRoot 2>&1
+        Assert-Equal 1 $LASTEXITCODE "Julkinen ss ei säilyttänyt kolmea salaista löydöstä FINDINGS/1-tilassa."
+        foreach ($secretReportName in @("gitleaks.txt", "trufflehog.txt", "semgrep-secrets.txt")) {
+            $secretReport = Get-Content -Raw -LiteralPath (Join-Path $temporaryRoot "reports\$secretReportName")
+            Assert-True (
+                $secretReport -match "Active findings: 3"
+            ) "$secretReportName ei käyttänyt poikkeusrekisteriä lopulliseen finding-countiin."
+            Assert-True (
+                $secretReport -match "Allowed findings: 1"
+            ) "$secretReportName ei raportoinut yhtä täsmäpoikkeuksella sallittua Firebase-tunnistetta."
+        }
+        foreach ($secretArtifactName in @(
+            "gitleaks.txt"
+            "gitleaks.json"
+            "trufflehog.txt"
+            "trufflehog.jsonl"
+            "semgrep-secrets.txt"
+            "semgrep-secrets.json"
+        )) {
+            $secretArtifact = Get-Content -Raw -LiteralPath (Join-Path $temporaryRoot "reports\$secretArtifactName")
+            Assert-True (
+                $secretArtifact -notmatch [regex]::Escape($allowedFixtureRaw)
+            ) "Sallitun Firebase-löydöksen raakaarvo vuoti artefaktiin $secretArtifactName."
+        }
     }
     finally {
         $env:PATH = $originalPath
         $env:ANDROID_CHECK_TRUFFLEHOG_EXECUTABLE = $originalTruffleExecutable
         $env:TRUFFLEHOG_SCAN_MARKER = $originalTruffleMarker
         $env:TRUFFLEHOG_FAKE_VERSION = $originalTruffleVersion
+        $env:GITLEAKS_FIXTURE_JSON = $originalGitleaksFixture
+        $env:SEMGREP_FIXTURE_JSON = $originalSemgrepFixture
+        $env:TRUFFLEHOG_FIXTURE_JSONL = $originalTruffleFixture
     }
 }
 finally {

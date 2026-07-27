@@ -266,6 +266,16 @@ function ConvertFrom-TruffleHogJsonLine {
     $path = $path.Replace("\", "/")
     $detector = [string]$record.DetectorName
     $commit = if ($null -eq $gitSource) { "" } else { [string]$gitSource.commit }
+    $kind = if ($null -ne $source.PSObject.Properties["kind"]) {
+        [string]$source.kind
+    } else {
+        $detector
+    }
+    $key = if ($null -ne $source.PSObject.Properties["key"]) {
+        [string]$source.key
+    } else {
+        ""
+    }
     $sensitiveValues = @(
         [string]$record.Raw
         [string]$record.RawV2
@@ -286,15 +296,21 @@ function ConvertFrom-TruffleHogJsonLine {
         $path -match '(^|/)[.]?\.(/|$)' -or
         $path -match '[\x00-\x1F]' -or
         -not (Test-PathWithinRoot -Path (Join-Path $ProjectRoot $path) -Root $ProjectRoot) -or
-        (-not [string]::IsNullOrWhiteSpace($commit) -and $commit -notmatch '^[A-Fa-f0-9]{7,64}$')
+        (-not [string]::IsNullOrWhiteSpace($commit) -and $commit -notmatch '^[A-Fa-f0-9]{7,64}$') -or
+        (-not [string]::IsNullOrWhiteSpace($kind) -and $kind -notmatch '^[A-Za-z][A-Za-z0-9._-]{0,127}$') -or
+        (-not [string]::IsNullOrWhiteSpace($key) -and $key -notmatch '^[A-Za-z0-9_.\[\]-]{1,256}$')
     ) {
         throw "TRUFFLEHOG_JSON_INVALID"
     }
 
     return [pscustomobject][ordered]@{
+        tool = "secret-scan"
+        ruleId = if ($kind -eq "PublicFirebaseIdentifier") { "firebase.public-identifier" } else { $detector }
         detector = $detector
         findingId = [guid]::NewGuid().ToString("N")
         path = $path
+        key = $key
+        kind = $kind
         line = if ($null -eq $source.PSObject.Properties["line"]) { 0 } else { [int]$source.line }
         verified = [bool]$record.Verified
         commit = $commit
@@ -310,6 +326,7 @@ function Invoke-SafeTruffleHogScan {
         [Parameter(Mandatory)][string]$Executable,
         [string[]]$Arguments = @(),
         [hashtable]$Environment = @{},
+        $Exceptions = ([pscustomobject]@{ schemaVersion = 1; exceptions = @() }),
         [Parameter(Mandatory)][string]$ToolVersion,
         [timespan]$Timeout = (Get-ProjectCheckTimeout -CheckType StaticAnalysis)
     )
@@ -361,27 +378,30 @@ function Invoke-SafeTruffleHogScan {
             -Summary "TruffleHog process failed." -DisplayCommand $processResult.displayCommand
     }
 
+    $filteredFindings = Select-ActiveSecretFindings -Findings @($findings) -Exceptions $Exceptions
+    $activeFindings = @($filteredFindings.active)
     $jsonPath = Join-Path $StagingRoot "trufflehog.jsonl"
     $textPath = Join-Path $StagingRoot "trufflehog.txt"
-    $safeJsonLines = @($findings | ForEach-Object { $_ | ConvertTo-Json -Compress -Depth 10 })
+    $safeJsonLines = @($activeFindings | ForEach-Object { $_ | ConvertTo-Json -Compress -Depth 10 })
     Set-Content -LiteralPath $jsonPath -Encoding utf8 -Value $safeJsonLines
     $textLines = @(
         "TruffleHog $ToolVersion"
         "Run: $RunId"
-        "Findings: $($findings.Count)"
+        "Active findings: $($activeFindings.Count)"
+        "Allowed findings: $($filteredFindings.allowedCount)"
     )
-    foreach ($finding in $findings) {
+    foreach ($finding in $activeFindings) {
         $textLines += "{0} {1}:{2} verified={3} commit={4} id={5}" -f `
             $finding.detector, $finding.path, $finding.line, $finding.verified, $finding.commit, $finding.findingId
     }
     Set-Content -LiteralPath $textPath -Encoding utf8 -Value $textLines
 
-    $state = if ($processResult.exitCode -eq 183 -or $findings.Count -gt 0) { "FINDINGS" } else { "CLEAN" }
+    $state = if ($activeFindings.Count -gt 0) { "FINDINGS" } else { "CLEAN" }
     $reasonCode = if ($state -eq "FINDINGS") { "FINDINGS_PRESENT" } else { "CLEAN" }
     return New-SafetyResult -State $state -ReasonCode $reasonCode -Project $project -RunId $RunId `
         -StartedAt $startedAt -Tool "TruffleHog" -ToolVersion $ToolVersion `
         -Summary "TruffleHog output was sanitized in memory before publication." `
-        -Findings @($findings) `
+        -Findings @($activeFindings) `
         -ReportArtifacts @(
             [IO.Path]::GetRelativePath($ProjectRoot, $jsonPath).Replace("\", "/"),
             [IO.Path]::GetRelativePath($ProjectRoot, $textPath).Replace("\", "/")
@@ -639,6 +659,30 @@ function Test-SecretFindingAllowed {
     return $false
 }
 
+function Select-ActiveSecretFindings {
+    [CmdletBinding()]
+    param(
+        [object[]]$Findings = @(),
+        [Parameter(Mandatory)]$Exceptions,
+        [dateonly]$AsOf = [dateonly]::FromDateTime([datetime]::UtcNow)
+    )
+
+    $activeFindings = [Collections.Generic.List[object]]::new()
+    $allowedCount = 0
+    foreach ($finding in @($Findings)) {
+        if (Test-SecretFindingAllowed -Finding $finding -Exceptions $Exceptions -AsOf $AsOf) {
+            $allowedCount++
+        } else {
+            $activeFindings.Add($finding)
+        }
+    }
+    return [pscustomobject][ordered]@{
+        active = @($activeFindings)
+        activeCount = $activeFindings.Count
+        allowedCount = $allowedCount
+    }
+}
+
 function Get-SecretScanPlan {
     [CmdletBinding()]
     param(
@@ -663,6 +707,7 @@ Export-ModuleMember -Function @(
     "Get-AndroidSafetyCommandPlan"
     "Get-SafeSecretScanExcludePatterns"
     "Test-SecretFindingAllowed"
+    "Select-ActiveSecretFindings"
     "Get-SecretScanPlan"
     "Get-SafeDeepSecProviderLabel"
 )

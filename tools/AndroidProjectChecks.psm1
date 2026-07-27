@@ -613,13 +613,17 @@ function New-JsonScanSummary {
     param(
         [Parameter(Mandatory)][bool]$Valid,
         [Parameter(Mandatory)][int]$FindingCount,
-        [Parameter(Mandatory)][int]$ErrorCount
+        [Parameter(Mandatory)][int]$ErrorCount,
+        [int]$AllowedCount = 0,
+        [object[]]$Findings = @()
     )
 
     return [pscustomobject]@{
         Valid = $Valid
         FindingCount = $FindingCount
         ErrorCount = $ErrorCount
+        AllowedCount = $AllowedCount
+        Findings = @($Findings)
     }
 }
 
@@ -627,7 +631,9 @@ function Convert-SemgrepJsonToText {
     param(
         [Parameter(Mandatory)][string]$JsonPath,
         [Parameter(Mandatory)][string]$TextPath,
-        [Parameter(Mandatory)][string]$Title
+        [Parameter(Mandatory)][string]$Title,
+        $Exceptions = ([pscustomobject]@{ schemaVersion = 1; exceptions = @() }),
+        [switch]$SanitizeSecretResults
     )
 
     if (-not (Test-Path -LiteralPath $JsonPath)) {
@@ -639,16 +645,68 @@ function Convert-SemgrepJsonToText {
         $data = Get-Content -Raw -Encoding utf8 -LiteralPath $JsonPath | ConvertFrom-Json
         $results = @($data.results)
         $errors = @($data.errors)
+        $normalizedFindings = @(
+            foreach ($item in $results) {
+                $metadata = if ($null -ne $item.extra -and $null -ne $item.extra.PSObject.Properties["metadata"]) {
+                    $item.extra.metadata
+                } else {
+                    $null
+                }
+                [pscustomobject][ordered]@{
+                    tool = "secret-scan"
+                    ruleId = [string]$item.check_id
+                    path = ([string]$item.path).Replace("\", "/")
+                    key = if ($null -ne $metadata -and $null -ne $metadata.PSObject.Properties["secretKey"]) {
+                        [string]$metadata.secretKey
+                    } else {
+                        ""
+                    }
+                    kind = if ($null -ne $metadata -and $null -ne $metadata.PSObject.Properties["secretKind"]) {
+                        [string]$metadata.secretKind
+                    } else {
+                        [string]$item.check_id
+                    }
+                    line = if ($null -ne $item.start -and $null -ne $item.start.PSObject.Properties["line"]) {
+                        [int]$item.start.line
+                    } else {
+                        0
+                    }
+                }
+            }
+        )
+        $filteredFindings = Select-ActiveSecretFindings -Findings $normalizedFindings -Exceptions $Exceptions
+        $activeFindingKeys = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        foreach ($finding in @($filteredFindings.active)) {
+            [void]$activeFindingKeys.Add("$($finding.ruleId)`n$($finding.path)`n$($finding.line)")
+        }
+        $activeResults = @(
+            $results | Where-Object {
+                $line = if ($null -ne $_.start -and $null -ne $_.start.PSObject.Properties["line"]) {
+                    [int]$_.start.line
+                } else {
+                    0
+                }
+                $activeFindingKeys.Contains("$([string]$_.check_id)`n$(([string]$_.path).Replace('\', '/'))`n$line")
+            }
+        )
         $lines = @("== $Title ==")
-        if ($results.Count -eq 0) {
+        $lines += "Active findings: $($activeResults.Count)"
+        $lines += "Allowed findings: $($filteredFindings.allowedCount)"
+        if ($activeResults.Count -eq 0) {
             $lines += "Ei loydoksia."
         } else {
-            $lines += "Loydoksia: $($results.Count)"
-            foreach ($item in $results) {
+            $lines += "Loydoksia: $($activeResults.Count)"
+            foreach ($item in $activeResults) {
                 $path = if ($item.path) { $item.path } else { "?" }
                 $line = if ($item.start.line) { $item.start.line } else { "?" }
                 $checkId = if ($item.check_id) { $item.check_id } else { "?" }
-                $message = if ($item.extra.message) { $item.extra.message.Trim() } else { "" }
+                $message = if ($SanitizeSecretResults) {
+                    ""
+                } elseif ($item.extra.message) {
+                    $item.extra.message.Trim()
+                } else {
+                    ""
+                }
                 $lines += "- ${path}:${line} [$checkId] $message"
             }
         }
@@ -661,8 +719,20 @@ function Convert-SemgrepJsonToText {
         }
         $lines += "JSON: $JsonPath"
         Set-Content -LiteralPath $TextPath -Encoding utf8 -Value $lines
+        if ($SanitizeSecretResults) {
+            [pscustomobject][ordered]@{
+                results = @($filteredFindings.active)
+                errorCount = $errors.Count
+            } | ConvertTo-Json -Depth 20 |
+                Set-Content -LiteralPath $JsonPath -Encoding utf8
+        }
         $lines | ForEach-Object { Write-Host $_ }
-        return New-JsonScanSummary -Valid $true -FindingCount $results.Count -ErrorCount $errors.Count
+        return New-JsonScanSummary `
+            -Valid $true `
+            -FindingCount $activeResults.Count `
+            -ErrorCount $errors.Count `
+            -AllowedCount $filteredFindings.allowedCount `
+            -Findings @($filteredFindings.active)
     }
     catch {
         Add-Content -LiteralPath $TextPath -Encoding utf8 -Value "Semgrep-raportin parsinta epaonnistui: $($_.Exception.Message)"
@@ -676,7 +746,9 @@ function Invoke-SemgrepScan {
         [Parameter(Mandatory)][string]$Name,
         [Parameter(Mandatory)][string[]]$ConfigArgs,
         [Parameter(Mandatory)][string]$ReportName,
-        [Parameter(Mandatory)][string]$JsonReportName
+        [Parameter(Mandatory)][string]$JsonReportName,
+        $Exceptions = ([pscustomobject]@{ schemaVersion = 1; exceptions = @() }),
+        [switch]$SanitizeSecretResults
     )
 
     $semgrep = Get-Command semgrep -ErrorAction SilentlyContinue
@@ -711,12 +783,15 @@ function Invoke-SemgrepScan {
     )
 
     $code = Invoke-NativeReport -Executable $semgrep.Source -Arguments $args -WorkingDirectory $Context.Root -ReportPath $reportPath -Title $Name -Context $Context
-    $semgrepSummary = Convert-SemgrepJsonToText -JsonPath $jsonPath -TextPath $reportPath -Title $Name
-    if (
-        (-not $semgrepSummary.Valid -or $semgrepSummary.FindingCount -gt 0 -or $semgrepSummary.ErrorCount -gt 0) -and
-        $code -eq 0
-    ) {
+    $semgrepSummary = Convert-SemgrepJsonToText `
+        -JsonPath $jsonPath -TextPath $reportPath -Title $Name -Exceptions $Exceptions `
+        -SanitizeSecretResults:$SanitizeSecretResults
+    if (-not $semgrepSummary.Valid) {
+        $code = 2
+    } elseif ($semgrepSummary.ErrorCount -gt 0) {
         $code = 1
+    } elseif ($code -in @(0, 1)) {
+        $code = if ($semgrepSummary.FindingCount -gt 0) { 1 } else { 0 }
     }
 
     return New-CheckResult -Name $Name -Report $reportPath -ExitCode $code
@@ -1560,8 +1635,60 @@ function New-SecretScanSupportFiles {
     }
 }
 
-function Invoke-GitleaksScan {
+function Get-SecretScanExceptions {
     param([Parameter(Mandatory)]$Context)
+
+    $exceptionPath = Join-Path $Context.Root "config\check-exceptions.json"
+    if (-not (Test-Path -LiteralPath $exceptionPath -PathType Leaf)) {
+        return [pscustomobject][ordered]@{
+            schemaVersion = 1
+            exceptions = @()
+        }
+    }
+    return Import-ProjectCheckExceptions -Path $exceptionPath
+}
+
+function Get-GitleaksSecretSummary {
+    param(
+        [Parameter(Mandatory)][string]$JsonPath,
+        [Parameter(Mandatory)]$Exceptions
+    )
+
+    if (-not (Test-Path -LiteralPath $JsonPath -PathType Leaf)) {
+        return New-JsonScanSummary -Valid $false -FindingCount 0 -ErrorCount 1
+    }
+    try {
+        $records = @(Get-Content -Raw -Encoding utf8 -LiteralPath $JsonPath | ConvertFrom-Json)
+        $normalizedFindings = @(
+            foreach ($record in $records) {
+                [pscustomobject][ordered]@{
+                    tool = "secret-scan"
+                    ruleId = [string]$record.RuleID
+                    path = ([string]$record.File).Replace("\", "/")
+                    key = if ($null -ne $record.PSObject.Properties["Key"]) { [string]$record.Key } else { "" }
+                    kind = if ($null -ne $record.PSObject.Properties["Kind"]) { [string]$record.Kind } else { [string]$record.RuleID }
+                    line = if ($null -ne $record.PSObject.Properties["StartLine"]) { [int]$record.StartLine } else { 0 }
+                }
+            }
+        )
+        $filteredFindings = Select-ActiveSecretFindings -Findings $normalizedFindings -Exceptions $Exceptions
+        return New-JsonScanSummary `
+            -Valid $true `
+            -FindingCount $filteredFindings.activeCount `
+            -ErrorCount 0 `
+            -AllowedCount $filteredFindings.allowedCount `
+            -Findings @($filteredFindings.active)
+    }
+    catch {
+        return New-JsonScanSummary -Valid $false -FindingCount 0 -ErrorCount 1
+    }
+}
+
+function Invoke-GitleaksScan {
+    param(
+        [Parameter(Mandatory)]$Context,
+        [Parameter(Mandatory)]$Exceptions
+    )
 
     try {
         $tool = Resolve-GitleaksExecutable -Context $Context
@@ -1584,7 +1711,21 @@ function Invoke-GitleaksScan {
         "--report-path", $jsonPath
     )
     $code = Invoke-NativeReport -Executable $tool -Arguments $args -WorkingDirectory $Context.Root -ReportPath $reportPath -Title "gitleaks" -Context $Context
-    Add-Content -LiteralPath $reportPath -Encoding utf8 -Value "JSON: $jsonPath"
+    $summary = Get-GitleaksSecretSummary -JsonPath $jsonPath -Exceptions $Exceptions
+    if (-not $summary.Valid) {
+        $code = 2
+    } elseif ($code -in @(0, 1)) {
+        $code = if ($summary.FindingCount -gt 0) { 1 } else { 0 }
+    }
+    if ($summary.Valid) {
+        ConvertTo-Json -InputObject @($summary.Findings) -Depth 20 |
+            Set-Content -LiteralPath $jsonPath -Encoding utf8
+    }
+    Add-Content -LiteralPath $reportPath -Encoding utf8 -Value @(
+        "Active findings: $($summary.FindingCount)"
+        "Allowed findings: $($summary.AllowedCount)"
+        "JSON: $jsonPath"
+    )
     return New-CheckResult -Name "gitleaks" -Report $reportPath -ExitCode $code
 }
 
@@ -1643,6 +1784,7 @@ function Resolve-GitCommitRange {
 function Invoke-TruffleHogScan {
     param(
         [Parameter(Mandatory)]$Context,
+        [Parameter(Mandatory)]$Exceptions,
         [switch]$History,
         [AllowNull()][AllowEmptyString()][string]$CommitRange
     )
@@ -1775,6 +1917,7 @@ function Invoke-TruffleHogScan {
         -RunId $runId `
         -Executable $scanExecutable `
         -Arguments $scanArguments `
+        -Exceptions $Exceptions `
         -ToolVersion $versionResult.toolVersion
     Ensure-ReportsDir -Context $Context
     $reportPath = Join-Path $Context.ReportsDir "trufflehog.txt"
@@ -1810,15 +1953,34 @@ function Invoke-SecretScanCommand {
         [AllowNull()][AllowEmptyString()][string]$CommitRange
     )
 
+    try {
+        $exceptions = Get-SecretScanExceptions -Context $Context
+    }
+    catch {
+        Ensure-ReportsDir -Context $Context
+        $reportPath = Join-Path $Context.ReportsDir "secret-scan-exceptions.txt"
+        Set-Content -LiteralPath $reportPath -Encoding utf8 -Value @(
+            "Secret scan exceptions"
+            "State: ERROR"
+            "Reason: CONFIG_INVALID"
+            "Summary: Salaisuustarkastuksen poikkeusrekisteri ei ole validi."
+        )
+        return @(
+            New-CheckResult -Name "secret-scan exceptions" -Report $reportPath -ExitCode 2
+        )
+    }
+
     if ($History) {
         return @(
-            Invoke-TruffleHogScan -Context $Context -History -CommitRange $CommitRange
+            Invoke-TruffleHogScan -Context $Context -Exceptions $exceptions -History -CommitRange $CommitRange
         )
     }
     return @(
-        Invoke-GitleaksScan -Context $Context
-        Invoke-TruffleHogScan -Context $Context
-        Invoke-SemgrepScan -Context $Context -Name "semgrep secrets" -ConfigArgs @("p/secrets") -ReportName "semgrep-secrets.txt" -JsonReportName "semgrep-secrets.json"
+        Invoke-GitleaksScan -Context $Context -Exceptions $exceptions
+        Invoke-TruffleHogScan -Context $Context -Exceptions $exceptions
+        Invoke-SemgrepScan -Context $Context -Name "semgrep secrets" -ConfigArgs @("p/secrets") `
+            -ReportName "semgrep-secrets.txt" -JsonReportName "semgrep-secrets.json" `
+            -Exceptions $exceptions -SanitizeSecretResults
     )
 }
 
