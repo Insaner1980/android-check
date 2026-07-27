@@ -341,15 +341,30 @@ function Invoke-SafeTruffleHogScan {
     $project = Split-Path -Leaf ([IO.Path]::GetFullPath($ProjectRoot).TrimEnd("\", "/"))
     $findings = [Collections.Generic.List[object]]::new()
     $convertLine = ${function:ConvertFrom-TruffleHogJsonLine}
-    $lineHandler = {
-        param([string]$Line)
+    $internalSanitizer = {
+        param(
+            [string[]]$StdoutLines,
+            [string[]]$StderrLines
+        )
 
-        $finding = & $convertLine -Line $Line -ProjectRoot $ProjectRoot
-        if ($null -eq $finding) {
-            return $null
+        $safeStdout = [Collections.Generic.List[string]]::new()
+        $safeStderr = [Collections.Generic.List[string]]::new()
+        foreach ($stream in @(
+            [pscustomobject]@{ source = @($StdoutLines); target = $safeStdout }
+            [pscustomobject]@{ source = @($StderrLines); target = $safeStderr }
+        )) {
+            foreach ($line in $stream.source) {
+                $finding = & $convertLine -Line $line -ProjectRoot $ProjectRoot
+                if ($null -ne $finding) {
+                    $findings.Add($finding)
+                    $stream.target.Add(($finding | ConvertTo-Json -Compress -Depth 10))
+                }
+            }
         }
-        $findings.Add($finding)
-        return ($finding | ConvertTo-Json -Compress -Depth 10)
+        return [pscustomobject]@{
+            stdout = @($safeStdout)
+            stderr = @($safeStderr)
+        }
     }.GetNewClosure()
 
     try {
@@ -359,8 +374,7 @@ function Invoke-SafeTruffleHogScan {
             -Environment $Environment `
             -WorkingDirectory $ProjectRoot `
             -Timeout $Timeout `
-            -StdoutLineHandler $lineHandler `
-            -StderrLineHandler $lineHandler
+            -InternalOutputSanitizer $internalSanitizer
     }
     catch {
         return New-SafetyResult -State ERROR -ReasonCode REPORT_INVALID -Project $project -RunId $RunId `

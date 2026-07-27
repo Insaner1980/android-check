@@ -88,71 +88,81 @@ function Invoke-BoundedLineHandler {
         return [pscustomobject]@{ timedOut = $true; cancelled = $false; output = @() }
     }
 
-    $runspace = [runspacefactory]::CreateRunspace()
-    $runspace.Open()
-    $powerShell = [powershell]::Create()
-    $powerShell.Runspace = $runspace
-    $asyncResult = $null
-    try {
-        if ($null -ne $Handler.Module) {
-            $parameterNames = @(
-                $Handler.Ast.ParamBlock.Parameters |
-                    ForEach-Object { $_.Name.VariablePath.UserPath }
-            )
-            $automaticNames = @(
-                "args", "input", "null", "true", "false", "_", "PSItem",
-                "this", "Error", "Host", "PID", "PSHOME", "PSScriptRoot"
-            )
-            $referencedNames = @(
-                $Handler.Ast.FindAll(
-                    {
-                        param($ast)
-                        $ast -is [Management.Automation.Language.VariableExpressionAst]
-                    },
-                    $true
-                ) |
-                    ForEach-Object { $_.VariablePath.UserPath } |
-                    Where-Object { $_ -notin $parameterNames -and $_ -notin $automaticNames } |
-                    Sort-Object -Unique
-            )
-            foreach ($name in $referencedNames) {
-                $variable = $Handler.Module.SessionState.PSVariable.Get($name)
-                if ($null -ne $variable) {
-                    $runspace.SessionStateProxy.SetVariable($name, $variable.Value)
-                }
-            }
-        }
-
-        $null = $powerShell.AddScript($Handler.ToString()).AddArgument($Line)
-        $asyncResult = $powerShell.BeginInvoke()
-
-        while (-not $asyncResult.IsCompleted) {
-            if ($CancellationToken.IsCancellationRequested) {
-                $powerShell.Stop()
-                try { $null = $powerShell.EndInvoke($asyncResult) } catch {}
-                return [pscustomobject]@{ timedOut = $false; cancelled = $true; output = @() }
-            }
-            if ($Stopwatch.Elapsed -ge $Timeout) {
-                $powerShell.Stop()
-                try { $null = $powerShell.EndInvoke($asyncResult) } catch {}
-                return [pscustomobject]@{ timedOut = $true; cancelled = $false; output = @() }
-            }
-            [void]$asyncResult.AsyncWaitHandle.WaitOne(10)
-        }
-
-        $output = @($powerShell.EndInvoke($asyncResult))
-        if ($powerShell.HadErrors) {
-            throw "Handler pipeline reported an error."
-        }
-        return [pscustomobject]@{ timedOut = $false; cancelled = $false; output = $output }
+    $remainingTicks = $Timeout.Ticks - $Stopwatch.Elapsed.Ticks
+    if ($remainingTicks -le 0) {
+        return [pscustomobject]@{ timedOut = $true; cancelled = $false; output = @() }
     }
-    finally {
-        if ($null -ne $asyncResult -and -not $asyncResult.IsCompleted) {
-            $powerShell.Stop()
-            try { $null = $powerShell.EndInvoke($asyncResult) } catch {}
+
+    $handlerHostScript = @'
+$ErrorActionPreference = "Stop"
+try {
+    $handlerText = [Text.Encoding]::UTF8.GetString(
+        [Convert]::FromBase64String($env:PROJECT_CHECK_HANDLER_SCRIPT)
+    )
+    $line = [Text.Encoding]::UTF8.GetString(
+        [Convert]::FromBase64String($env:PROJECT_CHECK_HANDLER_LINE)
+    )
+    $handler = [scriptblock]::Create($handlerText)
+    foreach ($value in @(& $handler $line)) {
+        if ($null -ne $value) {
+            $encoded = [Convert]::ToBase64String(
+                [Text.Encoding]::UTF8.GetBytes([string]$value)
+            )
+            [Console]::Out.WriteLine("HANDLER_VALUE:$encoded")
         }
-        $powerShell.Dispose()
-        $runspace.Dispose()
+    }
+    exit 0
+}
+catch {
+    [Console]::Error.WriteLine("HANDLER_FAILED")
+    exit 90
+}
+'@
+    $encodedHostScript = [Convert]::ToBase64String(
+        [Text.Encoding]::Unicode.GetBytes($handlerHostScript)
+    )
+    $handlerEnvironment = @{
+        PROJECT_CHECK_HANDLER_SCRIPT = [Convert]::ToBase64String(
+            [Text.Encoding]::UTF8.GetBytes($Handler.ToString())
+        )
+        PROJECT_CHECK_HANDLER_LINE = [Convert]::ToBase64String(
+            [Text.Encoding]::UTF8.GetBytes($Line)
+        )
+    }
+    $handlerResult = Invoke-ControlledProcess `
+        -FilePath (Join-Path $PSHOME "pwsh.exe") `
+        -Arguments @("-NoProfile", "-NonInteractive", "-EncodedCommand", $encodedHostScript) `
+        -Environment $handlerEnvironment `
+        -Timeout ([timespan]::FromTicks($remainingTicks)) `
+        -CancellationToken $CancellationToken
+
+    if ($handlerResult.timedOut -or $handlerResult.cancelled) {
+        return [pscustomobject]@{
+            timedOut = $handlerResult.timedOut
+            cancelled = $handlerResult.cancelled
+            output = @()
+        }
+    }
+    if ($handlerResult.exitCode -ne 0 -or -not [string]::IsNullOrWhiteSpace($handlerResult.stderr)) {
+        throw "Handler process failed."
+    }
+
+    $output = [Collections.Generic.List[string]]::new()
+    foreach ($encodedLine in @($handlerResult.stdout -split '\r?\n')) {
+        if ([string]::IsNullOrWhiteSpace($encodedLine)) {
+            continue
+        }
+        if ($encodedLine -notmatch '^HANDLER_VALUE:(?<Value>[A-Za-z0-9+/]*={0,2})$') {
+            throw "Handler process returned invalid output."
+        }
+        $output.Add(
+            [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Matches.Value))
+        )
+    }
+    return [pscustomobject]@{
+        timedOut = $false
+        cancelled = $false
+        output = @($output)
     }
 }
 
@@ -167,8 +177,16 @@ function Invoke-ControlledProcess {
         [System.Threading.CancellationToken]$CancellationToken = [System.Threading.CancellationToken]::None,
         [string[]]$Secrets = @(),
         [scriptblock]$StdoutLineHandler,
-        [scriptblock]$StderrLineHandler
+        [scriptblock]$StderrLineHandler,
+        [scriptblock]$InternalOutputSanitizer
     )
+
+    if (
+        $null -ne $InternalOutputSanitizer -and
+        ($null -ne $StdoutLineHandler -or $null -ne $StderrLineHandler)
+    ) {
+        throw "InternalOutputSanitizer cannot be combined with line handlers."
+    }
 
     $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
     $startInfo.FileName = $FilePath
@@ -268,37 +286,36 @@ function Invoke-ControlledProcess {
         if (-not $timedOut -and -not $cancelled) {
             try {
                 $handlerBoundaryReached = $false
-                foreach ($line in $rawStdoutLines) {
-                    $safeLines = if ($null -eq $StdoutLineHandler) {
-                        @(Protect-ProcessText -Text $line -Secrets $Secrets)
-                    } else {
-                        $handlerResult = Invoke-BoundedLineHandler `
-                            -Handler $StdoutLineHandler `
-                            -Line $line `
-                            -Stopwatch $stopwatch `
-                            -Timeout $Timeout `
-                            -CancellationToken $CancellationToken
-                        if ($handlerResult.timedOut -or $handlerResult.cancelled) {
-                            $timedOut = $handlerResult.timedOut
-                            $cancelled = $handlerResult.cancelled
-                            $handlerBoundaryReached = $true
-                            break
-                        }
-                        @($handlerResult.output)
+                if ($null -ne $InternalOutputSanitizer) {
+                    $sanitizedStreams = & $InternalOutputSanitizer @($rawStdoutLines) @($rawStderrLines)
+                    if (
+                        $null -eq $sanitizedStreams -or
+                        $null -eq $sanitizedStreams.PSObject.Properties["stdout"] -or
+                        $null -eq $sanitizedStreams.PSObject.Properties["stderr"]
+                    ) {
+                        throw "Internal output sanitizer returned an invalid result."
                     }
-                    foreach ($safeLine in $safeLines) {
+                    foreach ($safeLine in @($sanitizedStreams.stdout)) {
                         if ($null -ne $safeLine) {
-                            $stdoutLines.Add((Protect-ProcessText -Text ([string]$safeLine) -Secrets $Secrets))
+                            $stdoutLines.Add(
+                                (Protect-ProcessText -Text ([string]$safeLine) -Secrets $Secrets)
+                            )
                         }
                     }
-                }
-                if (-not $handlerBoundaryReached) {
-                    foreach ($line in $rawStderrLines) {
-                        $safeLines = if ($null -eq $StderrLineHandler) {
+                    foreach ($safeLine in @($sanitizedStreams.stderr)) {
+                        if ($null -ne $safeLine) {
+                            $stderrLines.Add(
+                                (Protect-ProcessText -Text ([string]$safeLine) -Secrets $Secrets)
+                            )
+                        }
+                    }
+                } else {
+                    foreach ($line in $rawStdoutLines) {
+                        $safeLines = if ($null -eq $StdoutLineHandler) {
                             @(Protect-ProcessText -Text $line -Secrets $Secrets)
                         } else {
                             $handlerResult = Invoke-BoundedLineHandler `
-                                -Handler $StderrLineHandler `
+                                -Handler $StdoutLineHandler `
                                 -Line $line `
                                 -Stopwatch $stopwatch `
                                 -Timeout $Timeout `
@@ -313,7 +330,33 @@ function Invoke-ControlledProcess {
                         }
                         foreach ($safeLine in $safeLines) {
                             if ($null -ne $safeLine) {
-                                $stderrLines.Add((Protect-ProcessText -Text ([string]$safeLine) -Secrets $Secrets))
+                                $stdoutLines.Add((Protect-ProcessText -Text ([string]$safeLine) -Secrets $Secrets))
+                            }
+                        }
+                    }
+                    if (-not $handlerBoundaryReached) {
+                        foreach ($line in $rawStderrLines) {
+                            $safeLines = if ($null -eq $StderrLineHandler) {
+                                @(Protect-ProcessText -Text $line -Secrets $Secrets)
+                            } else {
+                                $handlerResult = Invoke-BoundedLineHandler `
+                                    -Handler $StderrLineHandler `
+                                    -Line $line `
+                                    -Stopwatch $stopwatch `
+                                    -Timeout $Timeout `
+                                    -CancellationToken $CancellationToken
+                                if ($handlerResult.timedOut -or $handlerResult.cancelled) {
+                                    $timedOut = $handlerResult.timedOut
+                                    $cancelled = $handlerResult.cancelled
+                                    $handlerBoundaryReached = $true
+                                    break
+                                }
+                                @($handlerResult.output)
+                            }
+                            foreach ($safeLine in $safeLines) {
+                                if ($null -ne $safeLine) {
+                                    $stderrLines.Add((Protect-ProcessText -Text ([string]$safeLine) -Secrets $Secrets))
+                                }
                             }
                         }
                     }

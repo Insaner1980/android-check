@@ -283,9 +283,7 @@ Start-Sleep -Seconds 30
 
     $slowHandlerRawValue = "handler-raw-$([guid]::NewGuid().ToString('N'))"
     $slowLineHandler = {
-        param([string]$Line)
-        Start-Sleep -Seconds 2
-        return $Line
+        [Threading.Thread]::Sleep(2000)
     }
 
     # Rikkoontuminen: nopeasti päättyneen prosessin handler-vaihe ohittaa 500 ms timeout-rajan ja julkaisee raakasisällön.
@@ -307,9 +305,33 @@ Start-Sleep -Seconds 30
     ) "Timeout julkaisi handlerille annetun raakasisällön."
     Assert-True ($slowTimeoutResult.errorSummary -match "^TIMEOUT:") "Timeout ei palauttanut geneeristä turvallista virhettä."
 
+    $handlerMarkerPath = Join-Path $processTestRoot "late-handler-write.txt"
+    $escapedHandlerMarkerPath = $handlerMarkerPath.Replace("'", "''")
+    $lateWritingHandler = [scriptblock]::Create(@"
+[Threading.Thread]::Sleep(2000)
+Set-Content -LiteralPath '$escapedHandlerMarkerPath' -Encoding ascii -Value 'late write'
+"@)
+    $lateWriteResult = Invoke-ControlledProcess `
+        -FilePath $env:ComSpec `
+        -Arguments @("/d", "/s", "/c", "echo %PROJECT_CHECK_HANDLER_RAW%") `
+        -Environment @{ PROJECT_CHECK_HANDLER_RAW = $slowHandlerRawValue } `
+        -Timeout (New-TimeSpan -Milliseconds 500) `
+        -StdoutLineHandler $lateWritingHandler
+    Assert-True $lateWriteResult.timedOut "Viivästetyn kirjoittajan handleria ei aikakatkaistu."
+    Start-Sleep -Milliseconds 2200
+    Assert-True (
+        -not (Test-Path -LiteralPath $handlerMarkerPath)
+    ) "Aikakatkaistu handler jäi taustalle ja kirjoitti dataa palautuksen jälkeen."
+
     # Rikkoontuminen: nopeasti päättyneen prosessin handler-vaihe ohittaa cancellation-rajan ja julkaisee raakasisällön.
     $slowCancellation = [Threading.CancellationTokenSource]::new()
     try {
+        $cancelHandlerMarkerPath = Join-Path $processTestRoot "late-cancel-handler-write.txt"
+        $escapedCancelHandlerMarkerPath = $cancelHandlerMarkerPath.Replace("'", "''")
+        $lateCancelWritingHandler = [scriptblock]::Create(@"
+[Threading.Thread]::Sleep(2000)
+Set-Content -LiteralPath '$escapedCancelHandlerMarkerPath' -Encoding ascii -Value 'late write'
+"@)
         $slowCancellation.CancelAfter(500)
         $slowCancellationWatch = [Diagnostics.Stopwatch]::StartNew()
         $slowCancelResult = Invoke-ControlledProcess `
@@ -318,7 +340,7 @@ Start-Sleep -Seconds 30
             -Environment @{ PROJECT_CHECK_HANDLER_RAW = $slowHandlerRawValue } `
             -Timeout (New-TimeSpan -Seconds 10) `
             -CancellationToken $slowCancellation.Token `
-            -StdoutLineHandler $slowLineHandler
+            -StdoutLineHandler $lateCancelWritingHandler
         $slowCancellationWatch.Stop()
         Assert-True $slowCancelResult.cancelled "Hitaan handlerin prosessia ei merkitty peruutetuksi."
         Assert-True $slowCancelResult.terminationVerified "Hitaan handlerin peruutus ei varmistanut prosessin päättymistä."
@@ -329,10 +351,93 @@ Start-Sleep -Seconds 30
             -not (($slowCancelResult | ConvertTo-Json -Depth 8).Contains($slowHandlerRawValue, [StringComparison]::Ordinal))
         ) "Cancellation julkaisi handlerille annetun raakasisällön."
         Assert-True ($slowCancelResult.errorSummary -match "^CANCELLED:") "Cancellation ei palauttanut geneeristä turvallista virhettä."
+        Start-Sleep -Milliseconds 2200
+        Assert-True (
+            -not (Test-Path -LiteralPath $cancelHandlerMarkerPath)
+        ) "Peruutettu handler jäi taustalle ja kirjoitti dataa palautuksen jälkeen."
     }
     finally {
         $slowCancellation.Dispose()
     }
+
+    $normalHandlerRaw = "normal-handler-raw-$([guid]::NewGuid().ToString('N'))"
+    $normalHandler = {
+        param([string]$Line)
+        "sanitized-output"
+    }
+    $normalHandlerResult = Invoke-ControlledProcess `
+        -FilePath $env:ComSpec `
+        -Arguments @("/d", "/s", "/c", "echo %PROJECT_CHECK_HANDLER_RAW%") `
+        -Environment @{ PROJECT_CHECK_HANDLER_RAW = $normalHandlerRaw } `
+        -Timeout (New-TimeSpan -Seconds 10) `
+        -StdoutLineHandler $normalHandler
+    Assert-Equal "sanitized-output" $normalHandlerResult.stdout "Eristetty normaali handler ei palauttanut sanitoitua arvoa."
+    Assert-True (
+        -not (($normalHandlerResult | ConvertTo-Json -Depth 8).Contains($normalHandlerRaw, [StringComparison]::Ordinal))
+    ) "Normaalin handlerin raw-rivi päätyi ControlledProcess-tulokseen."
+
+    $internalSanitizerRaw = "internal-sanitizer-raw-$([guid]::NewGuid().ToString('N'))"
+    $fixedInternalSanitizer = {
+        param([string[]]$StdoutLines, [string[]]$StderrLines)
+        [pscustomobject]@{
+            stdout = @("fixed-sanitized-output")
+            stderr = @()
+        }
+    }
+    $internalSanitizerResult = Invoke-ControlledProcess `
+        -FilePath $env:ComSpec `
+        -Arguments @("/d", "/s", "/c", "echo %PROJECT_CHECK_HANDLER_RAW%") `
+        -Environment @{ PROJECT_CHECK_HANDLER_RAW = $internalSanitizerRaw } `
+        -Timeout (New-TimeSpan -Seconds 10) `
+        -InternalOutputSanitizer $fixedInternalSanitizer
+    Assert-Equal "fixed-sanitized-output" $internalSanitizerResult.stdout "Kiinteä internal sanitizer ei palauttanut sanitoitua streamia."
+    Assert-True (
+        -not (($internalSanitizerResult | ConvertTo-Json -Depth 8).Contains($internalSanitizerRaw, [StringComparison]::Ordinal))
+    ) "Internal ephemeral bufferin raw-rivi päätyi ControlledProcess-tulokseen."
+
+    $failingInternalSanitizer = {
+        param([string[]]$StdoutLines, [string[]]$StderrLines)
+        throw $StdoutLines[0]
+    }
+    $internalSanitizerFailureMessage = ""
+    try {
+        $null = Invoke-ControlledProcess `
+            -FilePath $env:ComSpec `
+            -Arguments @("/d", "/s", "/c", "echo %PROJECT_CHECK_HANDLER_RAW%") `
+            -Environment @{ PROJECT_CHECK_HANDLER_RAW = $internalSanitizerRaw } `
+            -Timeout (New-TimeSpan -Seconds 10) `
+            -InternalOutputSanitizer $failingInternalSanitizer
+        throw "Virheellinen internal sanitizer hyväksyttiin."
+    }
+    catch {
+        $internalSanitizerFailureMessage = $_.Exception.Message
+    }
+    Assert-True (
+        $internalSanitizerFailureMessage -match "OUTPUT_HANDLER_FAILED"
+    ) "Internal sanitizer -virhe ei palauttanut geneeristä virhekoodia."
+    Assert-True (
+        -not $internalSanitizerFailureMessage.Contains($internalSanitizerRaw, [StringComparison]::Ordinal)
+    ) "Internal ephemeral bufferin raw-rivi vuoti exceptioniin."
+
+    $handlerSourceSecret = "handler-source-secret-$([guid]::NewGuid().ToString('N'))"
+    $failingHandler = [scriptblock]::Create("throw '$handlerSourceSecret'")
+    $handlerFailureMessage = ""
+    try {
+        $null = Invoke-ControlledProcess `
+            -FilePath $env:ComSpec `
+            -Arguments @("/d", "/s", "/c", "echo %PROJECT_CHECK_HANDLER_RAW%") `
+            -Environment @{ PROJECT_CHECK_HANDLER_RAW = $handlerSourceSecret } `
+            -Timeout (New-TimeSpan -Seconds 10) `
+            -StdoutLineHandler $failingHandler
+        throw "Virheellinen handler hyväksyttiin."
+    }
+    catch {
+        $handlerFailureMessage = $_.Exception.Message
+    }
+    Assert-True ($handlerFailureMessage -match "OUTPUT_HANDLER_FAILED") "Handler-virhe ei palauttanut geneeristä virhekoodia."
+    Assert-True (
+        -not $handlerFailureMessage.Contains($handlerSourceSecret, [StringComparison]::Ordinal)
+    ) "Handlerin lähdekoodi tai raw-ympäristöarvo vuoti virhediagnostiikkaan."
 
     $secretScript = Join-Path $processTestRoot "secret.ps1"
     Set-Content -LiteralPath $secretScript -Encoding utf8 -Value @'
