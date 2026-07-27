@@ -523,9 +523,98 @@ function Get-AndroidSafetyCommandPlan {
     }
 }
 
+function Get-SafeSecretScanExcludePatterns {
+    return @(
+        "(^|[\\/])\.git([\\/]|$)"
+        "(^|[\\/])\.gradle([\\/]|$)"
+        "(^|[\\/])\.idea([\\/]|$)"
+        "(^|[\\/])\.scannerwork([\\/]|$)"
+        "(^|[\\/])\.sonar([\\/]|$)"
+        "(^|[\\/])\.vs([\\/]|$)"
+        "(^|[\\/])\.deepsec[\\/]node_modules([\\/]|$)"
+        "(^|[\\/])caches([\\/]|$)"
+        "(^|[\\/])jdks([\\/]|$)"
+        "(^|[\\/])build([\\/]|$)"
+        "(^|[\\/])app[\\/]build([\\/]|$)"
+        "(^|[\\/])baselineprofile[\\/]build([\\/]|$)"
+        "(^|[\\/])reports([\\/]|$)"
+        "(^|[\\/])captures([\\/]|$)"
+        "(^|[\\/])\.externalNativeBuild([\\/]|$)"
+        "(^|[\\/])\.cxx([\\/]|$)"
+        "(^|[\\/])node_modules([\\/]|$)"
+        "(^|[\\/])androidx([\\/]|$)"
+    )
+}
+
+function Test-SecretFindingAllowed {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]$Finding,
+        [Parameter(Mandatory)]$Exceptions,
+        [dateonly]$AsOf = [dateonly]::FromDateTime([datetime]::UtcNow)
+    )
+
+    if (
+        [string]$Finding.kind -ne "PublicFirebaseIdentifier" -or
+        [string]$Finding.path -notin @("app/google-services.json", "google-services.json")
+    ) {
+        return $false
+    }
+    foreach ($entry in @($Exceptions.exceptions)) {
+        if (
+            [string]$entry.tool -ne "secret-scan" -or
+            [string]$entry.ruleId -ne "firebase.public-identifier" -or
+            [string]$entry.selector.type -ne "key" -or
+            [string]$entry.selector.value -cne [string]$Finding.key
+        ) {
+            continue
+        }
+        try {
+            $addedDate = [dateonly]::ParseExact([string]$entry.addedDate, "yyyy-MM-dd", [Globalization.CultureInfo]::InvariantCulture)
+            $expiryDate = [dateonly]::ParseExact([string]$entry.expiryDate, "yyyy-MM-dd", [Globalization.CultureInfo]::InvariantCulture)
+            $trackingUri = [uri][string]$entry.trackingUrl
+        }
+        catch {
+            return $false
+        }
+        if (
+            $addedDate -gt $AsOf -or
+            $expiryDate -lt $AsOf -or
+            [string]::IsNullOrWhiteSpace([string]$entry.justification) -or
+            [string]::IsNullOrWhiteSpace([string]$entry.owner) -or
+            -not $trackingUri.IsAbsoluteUri -or
+            $trackingUri.Scheme -cne "https"
+        ) {
+            return $false
+        }
+        return $true
+    }
+    return $false
+}
+
+function Get-SecretScanPlan {
+    [CmdletBinding()]
+    param(
+        [switch]$History,
+        [AllowNull()][AllowEmptyString()][string]$CommitRange
+    )
+
+    if ($History -and [string]::IsNullOrWhiteSpace($CommitRange)) {
+        throw "ss -History requires an explicit commit range."
+    }
+    return [pscustomobject][ordered]@{
+        scope = if ($History) { "git-history" } else { "worktree" }
+        history = [bool]$History
+        commitRange = if ($History) { $CommitRange } else { "" }
+    }
+}
+
 Export-ModuleMember -Function @(
     "Test-AndroidLintArtifacts"
     "Invoke-SafeTruffleHogScan"
     "Invoke-SafeDeepSecCheck"
     "Get-AndroidSafetyCommandPlan"
+    "Get-SafeSecretScanExcludePatterns"
+    "Test-SecretFindingAllowed"
+    "Get-SecretScanPlan"
 )

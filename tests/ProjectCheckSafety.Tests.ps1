@@ -384,6 +384,108 @@ exit 0
             @($plan | Where-Object { [string]$_ -match "DeepSec" }).Count -eq 0
         ) "Komennon '$command' plan sisältää DeepSecin."
     }
+
+    $secretExcludePatterns = @(Get-SafeSecretScanExcludePatterns)
+    Assert-True (
+        @($secretExcludePatterns | Where-Object { $_ -match "debug[.]credentials[.]properties" }).Count -eq 0
+    ) "debug.credentials.properties on edelleen kokonaan salaisuustarkastuksen ulkopuolella."
+    Assert-True (
+        @($secretExcludePatterns | Where-Object { $_ -match "google-services[.]json" }).Count -eq 0
+    ) "app/google-services.json on edelleen kokonaan salaisuustarkastuksen ulkopuolella."
+
+    $validFirebaseExceptions = [pscustomobject]@{
+        schemaVersion = 1
+        exceptions = @(
+            [pscustomobject]@{
+                tool = "secret-scan"
+                ruleId = "firebase.public-identifier"
+                selector = [pscustomobject]@{ type = "key"; value = "client.project_info.project_id" }
+                justification = "Firebase project id is a public application identifier."
+                owner = "security"
+                addedDate = "2026-07-01"
+                expiryDate = "2026-12-31"
+                trackingUrl = "https://example.invalid/security/1"
+            }
+        )
+    }
+    $publicFirebaseFinding = [pscustomobject]@{
+        path = "app/google-services.json"
+        key = "client.project_info.project_id"
+        kind = "PublicFirebaseIdentifier"
+    }
+    Assert-Equal $true (
+        Test-SecretFindingAllowed -Finding $publicFirebaseFinding `
+            -Exceptions $validFirebaseExceptions -AsOf ([dateonly]"2026-07-27")
+    ) "Validoitua Firebase-julkista tunnistetta ei sallittu."
+
+    $expiredFirebaseExceptions = $validFirebaseExceptions | ConvertTo-Json -Depth 20 | ConvertFrom-Json
+    $expiredFirebaseExceptions.exceptions[0].expiryDate = "2026-07-26"
+    Assert-Equal $false (
+        Test-SecretFindingAllowed -Finding $publicFirebaseFinding `
+            -Exceptions $expiredFirebaseExceptions -AsOf ([dateonly]"2026-07-27")
+    ) "Vanhentunut Firebase-poikkeus sallittiin."
+
+    foreach ($kind in @("PrivateKey", "ClientSecret", "ServiceAccount")) {
+        $privateFinding = [pscustomobject]@{
+            path = "app/google-services.json"
+            key = "client.project_info.project_id"
+            kind = $kind
+        }
+        Assert-Equal $false (
+            Test-SecretFindingAllowed -Finding $privateFinding `
+                -Exceptions $validFirebaseExceptions -AsOf ([dateonly]"2026-07-27")
+        ) "Salainen sisältö '$kind' sallittiin Firebase-poikkeuksella."
+    }
+
+    $worktreePlan = Get-SecretScanPlan
+    Assert-Equal "worktree" $worktreePlan.scope "Oletus-ss ei rajaudu työpuuhun."
+    Assert-Equal $false $worktreePlan.history "Oletus-ss skannaa Git-historiaa."
+    Assert-True ([string]::IsNullOrWhiteSpace($worktreePlan.commitRange)) "Oletus-ss raportoi commit-alueen."
+
+    $historyPlan = Get-SecretScanPlan -History -CommitRange "main..HEAD"
+    Assert-Equal "git-history" $historyPlan.scope "ss -History ei valinnut Git-historiaa."
+    Assert-Equal $true $historyPlan.history "ss -History ei raportoi historiatilaa."
+    Assert-Equal "main..HEAD" $historyPlan.commitRange "ss -History ei raportoi tarkastettua commit-aluetta."
+
+    New-Item -ItemType Directory -Force -Path (Join-Path $temporaryRoot "app") | Out-Null
+    Set-Content -LiteralPath (Join-Path $temporaryRoot "settings.gradle.kts") -Encoding utf8 -Value 'include(":app")'
+    Set-Content -LiteralPath (Join-Path $temporaryRoot "app\build.gradle.kts") -Encoding utf8 -Value 'plugins { id("com.android.application") }'
+    Set-Content -LiteralPath (Join-Path $temporaryRoot "gradlew.bat") -Encoding ascii -Value "@exit /b 0"
+    $entryPoint = Join-Path $PSScriptRoot "..\tools\InvokeProjectCheck.ps1"
+
+    foreach ($entryPlanCase in @(
+        [pscustomobject]@{ Command = "android-check"; Extra = @() },
+        [pscustomobject]@{ Command = "security-check"; Extra = @("-Full") }
+    )) {
+        $entryPlanOutput = & (Get-Command pwsh.exe).Source -NoProfile -File $entryPoint `
+            -ProjectCheckCommand $entryPlanCase.Command -Root $temporaryRoot -PlanOnly @($entryPlanCase.Extra) 2>&1
+        Assert-Equal 0 $LASTEXITCODE "Julkisen entrypointin plan epäonnistui."
+        Assert-True (
+            ($entryPlanOutput | Out-String) -notmatch "DeepSec|deepsec"
+        ) "Julkisen komennon '$($entryPlanCase.Command)' plan sisältää DeepSecin."
+    }
+
+    $entryDeepSecPlan = & (Get-Command pwsh.exe).Source -NoProfile -File $entryPoint `
+        -ProjectCheckCommand "deep-sec" -Root $temporaryRoot -PlanOnly 2>&1
+    Assert-Equal 0 $LASTEXITCODE "Julkisen ds -PlanOnly epäonnistui."
+    foreach ($planText in @("AllowExternalAI", "Provider", "app/src/main", "external", "cost")) {
+        Assert-True (
+            ($entryDeepSecPlan | Out-String) -match [regex]::Escape($planText)
+        ) "Julkisen ds -PlanOnly -tulosteesta puuttuu '$planText'."
+    }
+
+    $entryDeepSecRun = & (Get-Command pwsh.exe).Source -NoProfile -File $entryPoint `
+        -ProjectCheckCommand "deep-sec" -Root $temporaryRoot -Provider "openai" 2>&1
+    Assert-Equal 2 $LASTEXITCODE "Julkinen ds ilman -AllowExternalAI-lupaa ei palauttanut ERROR/2:ta."
+    Assert-True (
+        ($entryDeepSecRun | Out-String) -match "APPROVAL|AllowExternalAI"
+    ) "Julkinen ds ilman lupaa ei kertonut puuttuvasta hyväksynnästä."
+
+    $entryHistoryPlan = & (Get-Command pwsh.exe).Source -NoProfile -File $entryPoint `
+        -ProjectCheckCommand "secret-scan" -Root $temporaryRoot -PlanOnly `
+        -History -CommitRange "main..HEAD" 2>&1
+    Assert-Equal 0 $LASTEXITCODE "Julkisen ss -History -PlanOnly epäonnistui."
+    Assert-True (($entryHistoryPlan | Out-String) -match "main[.][.]HEAD") "Julkinen ss -History ei raportoi commit-aluetta."
 }
 finally {
     if (Test-Path -LiteralPath $temporaryRoot) {

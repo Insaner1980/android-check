@@ -83,6 +83,8 @@ try {
     Set-Content -LiteralPath (Join-Path $maskedNvdRoot "app\build.gradle.kts") -Encoding utf8 -Value ''
     Set-Content -LiteralPath (Join-Path $maskedNvdRoot "gradlew.bat") -Encoding ascii -Value @(
         '@echo off',
+        'mkdir "%~dp0app\build\reports" 2>nul',
+        'echo ^<issues format="6" /^>>"%~dp0app\build\reports\lint-results-debug.xml"',
         'echo task=%*',
         'echo NVD_API_KEY=%NVD_API_KEY%',
         'echo NVD_API_KEY=%NVD_API_KEY%>>"%~dp0nvd-env.txt"',
@@ -193,8 +195,7 @@ try {
     Set-Content -LiteralPath (Join-Path $highRiskLintRoot "gradlew.bat") -Encoding ascii -Value @(
         '@echo off',
         'mkdir "%~dp0app\build\reports" 2>nul',
-        'echo C:\fake\app\src\main\AndroidManifest.xml: Warning: Backup rules are missing [DataExtractionRules]>"%~dp0app\build\reports\lint-results-debug.txt"',
-        'echo 0 errors, 1 warnings>>"%~dp0app\build\reports\lint-results-debug.txt"',
+        'echo ^<issues format="6"^>^<issue id="DataExtractionRules" severity="Warning" message="Backup rules are missing"^>^<location file="app/src/main/AndroidManifest.xml" line="7" /^>^</issue^>^</issues^>>"%~dp0app\build\reports\lint-results-debug.xml"',
         'echo task=%*',
         'exit /b 0'
     )
@@ -203,7 +204,7 @@ try {
     $highRiskLintReportPath = Join-Path $highRiskLintRoot "reports\lint.txt"
     Assert-True (Test-Path -LiteralPath $highRiskLintReportPath) "lint-check ei kirjoita Android lint -raporttia."
     $highRiskLintReport = Get-Content -Raw -LiteralPath $highRiskLintReportPath
-    Assert-True ($highRiskLintReport -match "Android lint text report") "lint-check ei liita Android lintin tekstiraporttia wrapper-raporttiin."
+    Assert-True ($highRiskLintReport -match "State: FINDINGS") "lint-check ei validoi Android lintin XML-raporttia."
     Assert-True ($highRiskLintReport -match "DataExtractionRules") "lint-check ei nayta korkean riskin lint-ID:ta raportissa."
     Assert-Equal 1 $global:AndroidProjectCheckLastExitCode "lint-check ei palauta virhetta korkean riskin lint-loydoksesta."
 }
@@ -225,8 +226,7 @@ try {
     Set-Content -LiteralPath (Join-Path $googleSecurityLintRoot "gradlew.bat") -Encoding ascii -Value @(
         '@echo off',
         'mkdir "%~dp0app\build\reports" 2>nul',
-        'echo C:\fake\app\src\main\AndroidManifest.xml:12: Warning: Legacy external storage is enabled [InsecureLegacyExternalStorage]>"%~dp0app\build\reports\lint-results-debug.txt"',
-        'echo 0 errors, 1 warnings>>"%~dp0app\build\reports\lint-results-debug.txt"',
+        'echo ^<issues format="6"^>^<issue id="InsecureLegacyExternalStorage" severity="Warning" message="Legacy external storage is enabled"^>^<location file="app/src/main/AndroidManifest.xml" line="12" /^>^</issue^>^</issues^>>"%~dp0app\build\reports\lint-results-debug.xml"',
         'echo task=%*',
         'exit /b 0'
     )
@@ -265,7 +265,9 @@ foreach ($root in $projectRoots) {
     $plan = Invoke-AndroidProjectCheck -Command "security-check" -Root $root -PlanOnly -Full 6>&1 | Out-String
     Assert-True ($plan -match "dependency-check") "$root security-check -Full ei sisalla dependency-checkia."
     Assert-True ($plan -match "secret-scan") "$root security-check -Full ei sisalla secret-scania."
-    Assert-True ($plan -match "android-check") "$root security-check -Full ei sisalla android-checkia."
+    Assert-True ($plan -match "project semgrep") "$root security-check -Full ei sisalla projektin Semgrep-tarkastusta."
+    Assert-True ($plan -match "mobsfscan") "$root security-check -Full ei sisalla MobSF-tarkastusta."
+    Assert-True ($plan -notmatch "DeepSec|deepsec") "$root security-check -Full sisaltaa DeepSecin."
 }
 
 Assert-True ($moduleSource -match "Resolve-OsvScannerExecutable") "OSV-resoluutio ei tue projektikohtaista tyokalua."
@@ -285,10 +287,6 @@ Assert-True ($moduleSource -match "Resolve-PmdExecutable") "PMD-resoluutio ei tu
 Assert-True ($moduleSource -match "api.github.com/repos/pmd/pmd/releases/latest") "PMD-resoluutio ei hae uusinta releasea GitHubista."
 Assert-True ($moduleSource -match "Confirm-GitHubReleaseAssetDigest") "PMD-lataus ei tarkista GitHubin SHA256-digestia."
 Assert-True ($moduleSource -match "Get-SecretScanExcludePatterns") "Secret scan ei rajaa generoitujen hakemistojen kohinaa."
-Assert-True ($moduleSource.Contains('(^|[\\/])caches([\\/]|$)')) "Secret scan ei rajaa projektin paikallista caches-hakemistoa."
-Assert-True ($moduleSource.Contains('(^|[\\/])jdks([\\/]|$)')) "Secret scan ei rajaa projektin paikallista jdks-toolchain-hakemistoa."
-Assert-True ($moduleSource -match "debug\\.credentials\\.properties") "Secret scan ei rajaa paikallisia debug-credentialeja."
-Assert-True ($moduleSource -match "google-services\\.json") "Secret scan ei rajaa Firebase-konfiguraatiota."
 
 Assert-Equal $wrapperNames.Count (@($wrapperNames | Sort-Object -Unique).Count) "Komentolyhenteissa on duplikaatti."
 $planTestRoot = "C:\Dev\dBcheck"
@@ -396,13 +394,6 @@ if ($mobSfStart -ge 0 -and $deepSecStart -gt $mobSfStart) {
     Assert-Regression ($mobSfSource -match "mobSfSummary\.FindingCount") "MobSFscan-JSON-loydokset pitaa varmistaa exit-koodista riippumatta."
 }
 Assert-Regression ($owaspSource -match "missingReportCode") "Puuttuvan OWASP JSON -raportin pitaa muuttaa onnistunutkin tyokalukoodi virheeksi."
-if ($deepSecStart -ge 0) {
-    $androidCheckStart = $moduleSource.IndexOf("function Invoke-AndroidCheckCommand")
-    if ($androidCheckStart -gt $deepSecStart) {
-        $deepSecSource = $moduleSource.Substring($deepSecStart, $androidCheckStart - $deepSecStart)
-        Assert-Regression ($deepSecSource -match "existing analyses") "DeepSec-raportin pitaa kertoa, kun aiemmat analyysit kaytetaan uudelleen."
-    }
-}
 
 $summaryStart = $moduleSource.IndexOf("function Write-CheckSummary")
 $invokeStart = $moduleSource.IndexOf("function Invoke-AndroidProjectCheck")
@@ -448,6 +439,8 @@ try {
     Set-Content -LiteralPath (Join-Path $customModuleRoot "mobile\src\main\kotlin\Example.kt") -Encoding utf8 -Value "class Example"
     Set-Content -LiteralPath (Join-Path $customModuleRoot "gradlew.bat") -Encoding ascii -Value @(
         '@echo off',
+        'mkdir "%~dp0mobile\build\reports" 2>nul',
+        'echo ^<issues format="6" /^>>"%~dp0mobile\build\reports\lint-results-debug.xml"',
         'echo %*>>"%~dp0gradle-args.txt"',
         'exit /b 0'
     )
@@ -504,8 +497,7 @@ try {
         'echo %* | findstr /c:":app:lint" >nul',
         'if %errorlevel%==0 (',
         '  mkdir "%~dp0app\build\reports" 2>nul',
-        '  echo C:\fake\app\src\main\res\values\strings.xml: Warning: Use plurals [PluralsCandidate]>"%~dp0app\build\reports\lint-results-debug.txt"',
-        '  echo 0 errors, 1 warnings>>"%~dp0app\build\reports\lint-results-debug.txt"',
+        '  echo ^<issues format="6"^>^<issue id="PluralsCandidate" severity="Warning" message="Use plurals"^>^<location file="app/src/main/res/values/strings.xml" line="5" /^>^</issue^>^</issues^>>"%~dp0app\build\reports\lint-results-debug.xml"',
         ')',
         'exit /b 0'
     )
