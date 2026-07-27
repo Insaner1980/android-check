@@ -201,7 +201,7 @@ try {
     $truffleScript = Join-Path $temporaryRoot "fake-trufflehog.ps1"
     Set-Content -LiteralPath $truffleScript -Encoding utf8 -Value @'
 param(
-    [ValidateSet("Valid", "Malformed", "ToolError", "CrossField")][string]$Mode = "Valid"
+    [ValidateSet("Valid", "Malformed", "ToolError", "CrossField", "KindEcho", "KeyEcho")][string]$Mode = "Valid"
 )
 
 if ($Mode -eq "Malformed") {
@@ -239,6 +239,12 @@ if ($Mode -eq "CrossField") {
     $record.SourceMetadata.Data.Git.file = $env:FIXTURE_SECRET
     $record.SourceMetadata.Data.Git.commit = $env:FIXTURE_SECRET
     $record.SourceMetadata.Data["MetadataEcho"] = $env:FIXTURE_SECRET
+}
+if ($Mode -eq "KindEcho") {
+    $record.SourceMetadata.Data.Git.kind = $env:FIXTURE_SECRET
+}
+if ($Mode -eq "KeyEcho") {
+    $record.SourceMetadata.Data.Git.key = $env:FIXTURE_SECRET
 }
 $json = $record | ConvertTo-Json -Compress -Depth 20
 [Console]::Out.WriteLine($json)
@@ -331,6 +337,29 @@ exit 183
         Assert-True (
             (Get-Content -Raw -LiteralPath $file.FullName) -notmatch [regex]::Escape($fixtureSecret)
         ) "Ristikkäiskenttävuoto päätyi tiedostoon $($file.FullName)."
+    }
+
+    foreach ($serializedFieldMode in @("KindEcho", "KeyEcho")) {
+        $serializedFieldStaging = Join-Path $temporaryRoot "reports\.staging\truffle-$($serializedFieldMode.ToLowerInvariant())"
+        New-Item -ItemType Directory -Force -Path $serializedFieldStaging | Out-Null
+        $serializedFieldOutput = Invoke-SafeTruffleHogScan `
+            -ProjectRoot $temporaryRoot `
+            -StagingRoot $serializedFieldStaging `
+            -RunId "truffle-$($serializedFieldMode.ToLowerInvariant())" `
+            -Executable (Get-Command pwsh.exe).Source `
+            -Arguments @("-NoProfile", "-File", $truffleScript, "-Mode", $serializedFieldMode) `
+            -Environment @{ FIXTURE_SECRET = $fixtureSecret } `
+            -ToolVersion "3.96.0"
+        Assert-Equal "ERROR" $serializedFieldOutput.state "Raw-salaisuus hyväksyttiin serialisoituun $serializedFieldMode-kenttään."
+        Assert-Equal 2 $serializedFieldOutput.exitCode "Serialisoitu $serializedFieldMode-vuoto ei palauttanut ERROR/2:ta."
+        Assert-True (
+            ($serializedFieldOutput | ConvertTo-Json -Depth 20) -notmatch [regex]::Escape($fixtureSecret)
+        ) "Serialisoitu $serializedFieldMode-vuoto näkyy tulosobjektissa."
+        foreach ($file in Get-ChildItem -LiteralPath $serializedFieldStaging -Recurse -File -ErrorAction SilentlyContinue) {
+            Assert-True (
+                (Get-Content -Raw -LiteralPath $file.FullName) -notmatch [regex]::Escape($fixtureSecret)
+            ) "Serialisoitu $serializedFieldMode-vuoto päätyi tiedostoon $($file.FullName)."
+        }
     }
 
     foreach ($file in Get-ChildItem -LiteralPath $temporaryRoot -Recurse -File) {

@@ -256,14 +256,10 @@ function ConvertFrom-TruffleHogJsonLine {
     if ($null -eq $source) {
         throw "TRUFFLEHOG_JSON_INVALID"
     }
-    $path = [string]$source.file
-    if ([string]::IsNullOrWhiteSpace($path)) {
+    $sourcePath = [string]$source.file
+    if ([string]::IsNullOrWhiteSpace($sourcePath)) {
         throw "TRUFFLEHOG_JSON_INVALID"
     }
-    if ([IO.Path]::IsPathRooted($path)) {
-        $path = [IO.Path]::GetRelativePath($ProjectRoot, $path)
-    }
-    $path = $path.Replace("\", "/")
     $detector = [string]$record.DetectorName
     $commit = if ($null -eq $gitSource) { "" } else { [string]$gitSource.commit }
     $kind = if ($null -ne $source.PSObject.Properties["kind"]) {
@@ -281,7 +277,7 @@ function ConvertFrom-TruffleHogJsonLine {
         [string]$record.RawV2
         [string]$record.Redacted
     ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
-    foreach ($candidate in @($detector, $path, $commit)) {
+    foreach ($candidate in @($detector, $sourcePath, $commit, $kind, $key)) {
         foreach ($sensitiveValue in $sensitiveValues) {
             if (
                 $candidate.Equals($sensitiveValue, [StringComparison]::Ordinal) -or
@@ -291,6 +287,12 @@ function ConvertFrom-TruffleHogJsonLine {
             }
         }
     }
+    $path = if ([IO.Path]::IsPathRooted($sourcePath)) {
+        [IO.Path]::GetRelativePath($ProjectRoot, $sourcePath)
+    } else {
+        $sourcePath
+    }
+    $path = $path.Replace("\", "/")
     if (
         $detector -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$' -or
         $path -match '(^|/)[.]?\.(/|$)' -or
