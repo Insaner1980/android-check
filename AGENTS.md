@@ -23,6 +23,11 @@ ydinlogiikkaa ei kopioida kuluttajiin.
   artefaktivalidoinnin, TruffleHogin ennen kirjoitusta tehtävän
   virtasanitoinnin, DeepSecin hyväksyntä-/provider-portin sekä
   salaisuustarkastuksen poikkeus- ja historiapolitiikan.
+- `tools/ProjectCheckManifestEngine.psm1` omistaa projektikohtaisen
+  `config/android-check.json`-identiteetin, settings-moduulidriftin,
+  Gradle-tehtäväkyvykkyyden, build/test-suunnitelmat sekä saman
+  ajokontekstin tehtävä- ja tulosvälimuistin. `bc` reitittyy
+  `build-check`-vaiheeseen ja `tc` `test-check`-vaiheeseen.
 - `tools/core/ProjectCheckResult.psm1` omistaa rakenteiset vaihe- ja
   aggregaattitulokset.
 - `tools/core/ControlledProcess.psm1` omistaa kaikki uudet ulkoisten
@@ -53,35 +58,40 @@ regressiotesti ajaa myös kaikki kymmenen ylläpidon kohdeworktreetä.
 ## Ytimen datavirta
 
 1. Lataa ja validoi `config/tools.lock.json`,
-   `config/android-check.json` ja `config/check-exceptions.json` ilman
-   PowerShell-koodin suorittamista.
-2. Hanki projektikohtainen ajolukko ja kirjoita vain aktiivisen ajon
+   projektijuuren yhtä projektia kuvaava `config/android-check.json` ja
+   `config/check-exceptions.json` ilman PowerShell-koodin suorittamista.
+   Projektin identiteetti on manifestin vakaa `projectId`, ei hakemiston nimi.
+2. Vertaa manifestin moduuleja `settings.gradle(.kts)`-includeihin ja
+   included build -määrittelyihin. `SCOPE_DRIFT/ERROR` estää ajon.
+   Manifestissa `derived`-merkityt tehtävät hyväksytään vasta kerran per
+   ajokonteksti tehtävän `tasks --all` -kyvykkyyslistauksen jälkeen.
+3. Hanki projektikohtainen ajolukko ja kirjoita vain aktiivisen ajon
    `reports/.staging/<runId>/`-hakemistoon.
-3. Aja ulkoiset työkalut `Invoke-ControlledProcess`-rajapinnan kautta ja
+4. Aja ulkoiset työkalut `Invoke-ControlledProcess`-rajapinnan kautta ja
    tuota rakenteiset vaihekohtaiset tulokset.
-4. Validoi artefaktien muoto, tuoreus, työkaluversio ja kattavuus.
+5. Validoi artefaktien muoto, tuoreus, työkaluversio ja kattavuus.
    Android Lintissä hyväksy vain nykyisen staging-ajon XML/SARIF ja hylkää
    puuttuva, vanha, rikkinäinen tai osittaisen moduuli-/varianttilaajuuden
    tulos `ERROR/2`:na.
-5. Käsittele TruffleHogin stdout ja stderr riveittäin muistissa. Raaka
+6. Käsittele TruffleHogin stdout ja stderr riveittäin muistissa. Raaka
    `Raw`, `RawV2`, `Redacted` tai alkuperäinen JSONL-rivi ei saa koskaan
    siirtyä tiedostoon tai konsoliin; raporttiin jää vain detectori,
    suhteellinen polku, rivi, vahvistustila, commit ja ajokohtainen
    satunnainen löydöstunniste.
-6. Käynnistä DeepSec vain suorasta `ds -AllowExternalAI -Provider <nimi>`
+7. Käynnistä DeepSec vain suorasta `ds -AllowExternalAI -Provider <nimi>`
    -pyynnöstä manifestista ratkaistulle lähdekoodilaajuudelle. `ac`, `sc`,
    `sc -Full`, suunnitelmat ja CI eivät sisällä DeepSeciä.
-7. Oletus-`ss` tarkastaa vain työpuun. Git-historia tarkastetaan vain
+8. Oletus-`ss` tarkastaa vain työpuun. Git-historia tarkastetaan vain
    `ss -History -CommitRange <alue>` -pyynnöllä, ja alue kirjataan
    raporttiin. `debug.credentials.properties` ja
    `app/google-services.json` eivät ole kokonaispoissulkuja; vain
    validoitu, voimassa oleva täsmäpoikkeus voi sallia julkisen Firebase-
    tunnisteen, ei private key-, client secret- tai service account
    -sisältöä.
-8. Kirjoita kestävä julkaisujournal ennen flat-tiedostojen atomisia
+9. Kirjoita kestävä julkaisujournal ennen flat-tiedostojen atomisia
    kohdevaihtoja. Palauta keskeneräinen julkaisu ajolukon alla seuraavan
    ajon alussa, äläkä poista palautusbackupia epäonnistuneessa rollbackissa.
-9. Julkaise valmis ajo `reports/runs/<runId>/`-hakemistoon ja kirjoita
+10. Julkaise valmis ajo `reports/runs/<runId>/`-hakemistoon ja kirjoita
    `reports/latest.json` viimeisenä.
 
 Ytimen regressiotesti on `tests/ProjectCheckCore.Tests.ps1`. Vanhan
@@ -91,3 +101,6 @@ Reitityksen ja oikean PowerShell 7 -profiilin regressiotesti on
 Turvallisuusrajojen käyttäytymistesti on
 `tests/ProjectCheckSafety.Tests.ps1`; se käyttää vain testikaksoisia
 prosesseja eikä käynnistä oikeita skannereita tai DeepSeciä.
+Manifesti-, drift-, capability-, `bc`/`tc`- ja Gradle-suunnitelmien
+käyttäytymistesti on `tests/ProjectCheckManifestEngine.Tests.ps1`; se ei
+käynnistä oikeaa Gradlea.
