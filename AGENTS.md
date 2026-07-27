@@ -5,3 +5,41 @@
 
 No previous sessions found.
 </claude-mem-context>
+
+# Android-checkin yhteinen ydin
+
+Android-check omistaa Windows-checkin, PowerShell-profiilin ja
+projektikääreiden myöhemmin käyttämän yhteisen tarkistusytimen. Uutta
+ydinlogiikkaa ei kopioida kuluttajiin.
+
+- `tools/ProjectCheckCore.psm1` on ytimen ohut koostemoduuli.
+- `tools/core/ProjectCheckResult.psm1` omistaa rakenteiset vaihe- ja
+  aggregaattitulokset.
+- `tools/core/ControlledProcess.psm1` omistaa kaikki uudet ulkoisten
+  prosessien ajot, aikarajat, peruutukset ja lokitettavien arvojen peiton.
+- `tools/core/RunLifecycle.psm1` omistaa projektikohtaisen ajolukon,
+  staging-alueen sekä atomisen raporttijulkaisun.
+- `tools/core/ProjectCheckConfiguration.psm1` omistaa deklaratiivisten
+  JSON-asetusten, työkalulukon, projektimanifestin ja poikkeusten
+  lataamisen ja validoinnin.
+
+Vanha `tools/AndroidProjectChecks.psm1` ja sen julkiset komennot säilyvät
+toistaiseksi ennallaan. Kuluttajien migraatio tehdään erillisissä
+tehtävissä koostemoduulin kautta.
+
+## Ytimen datavirta
+
+1. Lataa ja validoi `config/tools.lock.json`,
+   `config/android-check.json` ja `config/check-exceptions.json` ilman
+   PowerShell-koodin suorittamista.
+2. Hanki projektikohtainen ajolukko ja kirjoita vain aktiivisen ajon
+   `reports/.staging/<runId>/`-hakemistoon.
+3. Aja ulkoiset työkalut `Invoke-ControlledProcess`-rajapinnan kautta ja
+   tuota rakenteiset vaihekohtaiset tulokset.
+4. Validoi artefaktien muoto, tuoreus, työkaluversio ja kattavuus.
+5. Julkaise valmis ajo `reports/runs/<runId>/`-hakemistoon, korvaa
+   yhteensopivuustiedostot atomisesti ja kirjoita `reports/latest.json`
+   viimeisenä.
+
+Ytimen regressiotesti on `tests/ProjectCheckCore.Tests.ps1`. Vanhan
+käyttäytymisen regressiotesti on `tests/AndroidProjectChecks.Tests.ps1`.
