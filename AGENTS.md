@@ -12,6 +12,9 @@ Android-check omistaa Windows-checkin, PowerShell-profiilin ja
 projektikääreiden myöhemmin käyttämän yhteisen tarkistusytimen. Uutta
 ydinlogiikkaa ei kopioida kuluttajiin.
 
+- `tools/ProjectCheckRouting.psm1` omistaa Android-/Windows-projektin
+  rakenteisen luokittelun, keskitetyn komentokartan ja validoitujen
+  tarkistusasennusten ratkaisemisen.
 - `tools/ProjectCheckCore.psm1` on ytimen ohut koostemoduuli.
 - `tools/core/ProjectCheckResult.psm1` omistaa rakenteiset vaihe- ja
   aggregaattitulokset.
@@ -27,6 +30,13 @@ ydinlogiikkaa ei kopioida kuluttajiin.
 Vanha `tools/AndroidProjectChecks.psm1` ja sen julkiset komennot säilyvät
 toistaiseksi ennallaan. Kuluttajien migraatio tehdään erillisissä
 tehtävissä koostemoduulin kautta.
+
+PowerShell 7 -profiili tuo reititysmoduulin validoidusta Android-check-
+juuresta ja välittää yhden rakenteisen reititystuloksen perusteella
+Android-komennot `tools/InvokeProjectCheck.ps1`:lle tai Windows-komennot
+Windows-checkin entrypointille. Repo-local `tools/<komento>.ps1` ei ole
+projektityypin tunniste. Tukematon tai tuntematon reitti on aina
+`ERROR/2`, ei onnistunut ohitus.
 
 ## Ytimen datavirta
 
@@ -46,3 +56,5 @@ tehtävissä koostemoduulin kautta.
 
 Ytimen regressiotesti on `tests/ProjectCheckCore.Tests.ps1`. Vanhan
 käyttäytymisen regressiotesti on `tests/AndroidProjectChecks.Tests.ps1`.
+Reitityksen ja oikean PowerShell 7 -profiilin regressiotesti on
+`tests/ProjectCheckRouting.Tests.ps1`.
