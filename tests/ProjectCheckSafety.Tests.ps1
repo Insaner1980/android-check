@@ -169,6 +169,124 @@ try {
         -RunStartedAt $runStartedAt -GradleExitCode 0 -Artifacts @() `
         -RequiredScopes @([pscustomobject]@{ Module = ":app"; Variant = "debug" })
     Assert-Equal "ERROR" $oldTextResult.state "Vanha lint-results-*.txt valittiin vaadituksi artefaktiksi."
+
+    $truffleScript = Join-Path $temporaryRoot "fake-trufflehog.ps1"
+    Set-Content -LiteralPath $truffleScript -Encoding utf8 -Value @'
+param(
+    [ValidateSet("Valid", "Malformed", "ToolError")][string]$Mode = "Valid"
+)
+
+if ($Mode -eq "Malformed") {
+    [Console]::Out.WriteLine("{not-json:" + $env:FIXTURE_SECRET)
+    exit 0
+}
+if ($Mode -eq "ToolError") {
+    [Console]::Error.WriteLine("tool failed safely")
+    exit 7
+}
+
+$record = [ordered]@{
+    DetectorName = "FixtureDetector"
+    Raw = $env:FIXTURE_SECRET
+    RawV2 = "raw-v2-" + $env:FIXTURE_SECRET
+    Redacted = "REDACTED-" + $env:FIXTURE_SECRET
+    Verified = $true
+    SourceMetadata = @{
+        Data = @{
+            Filesystem = @{
+                file = "app/src/main/kotlin/example/App.kt"
+                line = 41
+            }
+            Git = @{
+                commit = "0123456789abcdef"
+                file = "app/src/main/kotlin/example/App.kt"
+                line = 41
+            }
+        }
+    }
+}
+$json = $record | ConvertTo-Json -Compress -Depth 20
+[Console]::Out.WriteLine($json)
+[Console]::Error.WriteLine($json)
+exit 183
+'@
+
+    $fixtureSecret = "fixture-secret-$([guid]::NewGuid().ToString('N'))"
+    $truffleStaging = Join-Path $temporaryRoot "reports\.staging\truffle-run-a"
+    New-Item -ItemType Directory -Force -Path $truffleStaging | Out-Null
+    $truffleOutput = Invoke-SafeTruffleHogScan `
+        -ProjectRoot $temporaryRoot `
+        -StagingRoot $truffleStaging `
+        -RunId "truffle-run-a" `
+        -Executable (Get-Command pwsh.exe).Source `
+        -Arguments @("-NoProfile", "-File", $truffleScript, "-Mode", "Valid") `
+        -Environment @{ FIXTURE_SECRET = $fixtureSecret } `
+        -ToolVersion "3.96.0"
+    $truffleResult = @($truffleOutput | Where-Object { $_.PSObject.Properties["state"] })[-1]
+    Assert-Equal "FINDINGS" $truffleResult.state "TruffleHogin 183 ei tuottanut FINDINGS-tilaa. $($truffleResult.summary)"
+    Assert-Equal 1 $truffleResult.exitCode "TruffleHog-löydöksen exit-koodi on väärä."
+    Assert-Equal 2 $truffleResult.findingCount "Stdoutia ja stderriä ei käsitelty samalla sanitoijalla."
+    foreach ($finding in $truffleResult.findings) {
+        Assert-Equal "FixtureDetector" $finding.detector "Sanitoidusta löydöksestä puuttuu detectori."
+        Assert-Equal "app/src/main/kotlin/example/App.kt" $finding.path "Löydöksen polkua ei suhteutettu projektiin."
+        Assert-Equal 41 $finding.line "Löydöksen rivinumero on väärä."
+        Assert-Equal $true $finding.verified "Löydöksen vahvistustila puuttuu."
+        Assert-Equal "0123456789abcdef" $finding.commit "Löydöksen commit puuttuu."
+        Assert-True (-not [string]::IsNullOrWhiteSpace($finding.findingId)) "Turvallinen löydöstunniste puuttuu."
+        Assert-True ($finding.findingId -ne $fixtureSecret) "Löydöstunniste on salaisuuden arvo."
+    }
+
+    $safeJsonPath = Join-Path $truffleStaging "trufflehog.jsonl"
+    $safeTextPath = Join-Path $truffleStaging "trufflehog.txt"
+    Assert-True (Test-Path -LiteralPath $safeJsonPath -PathType Leaf) "Sanitoitua TruffleHog-JSONL:ää ei kirjoitettu stagingiin."
+    Assert-True (Test-Path -LiteralPath $safeTextPath -PathType Leaf) "Sanitoitua TruffleHog-tekstiraporttia ei kirjoitettu stagingiin."
+    $safeJson = Get-Content -Raw -LiteralPath $safeJsonPath
+    $safeText = Get-Content -Raw -LiteralPath $safeTextPath
+    foreach ($forbidden in @($fixtureSecret, "raw-v2-$fixtureSecret", "REDACTED-$fixtureSecret")) {
+        Assert-True ($safeJson -notmatch [regex]::Escape($forbidden)) "Raaka TruffleHog-arvo päätyi JSONL-raporttiin."
+        Assert-True ($safeText -notmatch [regex]::Escape($forbidden)) "Raaka TruffleHog-arvo päätyi tekstiraporttiin."
+        Assert-True (($truffleOutput | Out-String) -notmatch [regex]::Escape($forbidden)) "Raaka TruffleHog-arvo päätyi PowerShell-virtaan."
+    }
+    $safeRecord = (Get-Content -LiteralPath $safeJsonPath | Select-Object -First 1) | ConvertFrom-Json
+    Assert-Equal "detector,findingId,path,line,verified,commit" (($safeRecord.PSObject.Properties.Name) -join ",") "Sanitoidussa JSONL:ssä on ylimääräisiä kenttiä."
+
+    $truffleStagingB = Join-Path $temporaryRoot "reports\.staging\truffle-run-b"
+    New-Item -ItemType Directory -Force -Path $truffleStagingB | Out-Null
+    $truffleResultB = Invoke-SafeTruffleHogScan `
+        -ProjectRoot $temporaryRoot -StagingRoot $truffleStagingB -RunId "truffle-run-b" `
+        -Executable (Get-Command pwsh.exe).Source `
+        -Arguments @("-NoProfile", "-File", $truffleScript, "-Mode", "Valid") `
+        -Environment @{ FIXTURE_SECRET = $fixtureSecret } -ToolVersion "3.96.0"
+    Assert-True (
+        $truffleResult.findings[0].findingId -ne $truffleResultB.findings[0].findingId
+    ) "Saman salaisuuden eri ajot tuottivat deterministisen löydöstunnisteen."
+
+    $malformedStaging = Join-Path $temporaryRoot "reports\.staging\truffle-malformed"
+    New-Item -ItemType Directory -Force -Path $malformedStaging | Out-Null
+    $malformedOutput = Invoke-SafeTruffleHogScan `
+        -ProjectRoot $temporaryRoot -StagingRoot $malformedStaging -RunId "truffle-malformed" `
+        -Executable (Get-Command pwsh.exe).Source `
+        -Arguments @("-NoProfile", "-File", $truffleScript, "-Mode", "Malformed") `
+        -Environment @{ FIXTURE_SECRET = $fixtureSecret } -ToolVersion "3.96.0"
+    Assert-Equal "ERROR" $malformedOutput.state "Rikkinäinen TruffleHog-JSONL ei ole ERROR."
+    Assert-Equal 2 $malformedOutput.exitCode "Rikkinäisen JSONL:n exit-koodi ei ole 2."
+    Assert-True (($malformedOutput | Out-String) -notmatch [regex]::Escape($fixtureSecret)) "Rikkinäinen JSONL paljasti alkuperäisen rivin."
+
+    $toolErrorStaging = Join-Path $temporaryRoot "reports\.staging\truffle-error"
+    New-Item -ItemType Directory -Force -Path $toolErrorStaging | Out-Null
+    $toolErrorOutput = Invoke-SafeTruffleHogScan `
+        -ProjectRoot $temporaryRoot -StagingRoot $toolErrorStaging -RunId "truffle-error" `
+        -Executable (Get-Command pwsh.exe).Source `
+        -Arguments @("-NoProfile", "-File", $truffleScript, "-Mode", "ToolError") `
+        -Environment @{ FIXTURE_SECRET = $fixtureSecret } -ToolVersion "3.96.0"
+    Assert-Equal "ERROR" $toolErrorOutput.state "TruffleHogin muu työkaluvika ei ole ERROR."
+    Assert-Equal 2 $toolErrorOutput.exitCode "TruffleHogin muun työkaluvian exit-koodi ei ole 2."
+
+    foreach ($file in Get-ChildItem -LiteralPath $temporaryRoot -Recurse -File) {
+        $content = Get-Content -Raw -LiteralPath $file.FullName -ErrorAction SilentlyContinue
+        Assert-True ($content -notmatch [regex]::Escape($fixtureSecret)) "Testisalaisuus päätyi tiedostoon $($file.FullName)."
+        Assert-True ($content -notmatch [regex]::Escape("raw-v2-$fixtureSecret")) "RawV2 päätyi tiedostoon $($file.FullName)."
+    }
 }
 finally {
     if (Test-Path -LiteralPath $temporaryRoot) {

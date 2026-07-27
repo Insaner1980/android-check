@@ -81,7 +81,9 @@ function Invoke-ControlledProcess {
         [string]$WorkingDirectory,
         [Parameter(Mandatory)][ValidateScript({ $_ -gt [timespan]::Zero })][timespan]$Timeout,
         [System.Threading.CancellationToken]$CancellationToken = [System.Threading.CancellationToken]::None,
-        [string[]]$Secrets = @()
+        [string[]]$Secrets = @(),
+        [scriptblock]$StdoutLineHandler,
+        [scriptblock]$StderrLineHandler
     )
 
     $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
@@ -128,23 +130,92 @@ function Invoke-ControlledProcess {
             $safeStartError = Protect-ProcessText -Text $_.Exception.Message -Secrets $Secrets
             throw "PROCESS_START_FAILED: '$safeExecutable': $safeStartError"
         }
-        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
-        $stderrTask = $process.StandardError.ReadToEndAsync()
+        $stdoutLines = [Collections.Generic.List[string]]::new()
+        $stderrLines = [Collections.Generic.List[string]]::new()
+        $stdoutComplete = $false
+        $stderrComplete = $false
+        $stdoutTask = $process.StandardOutput.ReadLineAsync()
+        $stderrTask = $process.StandardError.ReadLineAsync()
+        $handlerFailed = $false
+        $handlerFailureType = "Unknown"
 
-        while (-not $process.HasExited) {
+        while (-not $process.HasExited -or -not $stdoutComplete -or -not $stderrComplete) {
             if ($CancellationToken.IsCancellationRequested) {
                 $cancelled = $true
                 Stop-ProcessTree -Process $process
                 $terminationVerified = $process.HasExited
-                break
             }
-            if ($stopwatch.Elapsed -ge $Timeout) {
+            elseif ($stopwatch.Elapsed -ge $Timeout) {
                 $timedOut = $true
                 Stop-ProcessTree -Process $process
                 $terminationVerified = $process.HasExited
-                break
             }
-            Start-Sleep -Milliseconds 20
+
+            if (-not $stdoutComplete -and $stdoutTask.IsCompleted) {
+                $line = $stdoutTask.GetAwaiter().GetResult()
+                if ($null -eq $line) {
+                    $stdoutComplete = $true
+                }
+                else {
+                    try {
+                        $safeLines = if ($null -eq $StdoutLineHandler) {
+                            @(Protect-ProcessText -Text $line -Secrets $Secrets)
+                        }
+                        else {
+                            @(& $StdoutLineHandler $line)
+                        }
+                        foreach ($safeLine in $safeLines) {
+                            if ($null -ne $safeLine) {
+                                $stdoutLines.Add((Protect-ProcessText -Text ([string]$safeLine) -Secrets $Secrets))
+                            }
+                        }
+                    }
+                    catch {
+                        $handlerFailed = $true
+                        $handlerFailureType = $_.Exception.GetType().Name
+                    }
+                    if (-not $handlerFailed) {
+                        $stdoutTask = $process.StandardOutput.ReadLineAsync()
+                    }
+                }
+            }
+            if (-not $stderrComplete -and $stderrTask.IsCompleted) {
+                $line = $stderrTask.GetAwaiter().GetResult()
+                if ($null -eq $line) {
+                    $stderrComplete = $true
+                }
+                else {
+                    try {
+                        $safeLines = if ($null -eq $StderrLineHandler) {
+                            @(Protect-ProcessText -Text $line -Secrets $Secrets)
+                        }
+                        else {
+                            @(& $StderrLineHandler $line)
+                        }
+                        foreach ($safeLine in $safeLines) {
+                            if ($null -ne $safeLine) {
+                                $stderrLines.Add((Protect-ProcessText -Text ([string]$safeLine) -Secrets $Secrets))
+                            }
+                        }
+                    }
+                    catch {
+                        $handlerFailed = $true
+                        $handlerFailureType = $_.Exception.GetType().Name
+                    }
+                    if (-not $handlerFailed) {
+                        $stderrTask = $process.StandardError.ReadLineAsync()
+                    }
+                }
+            }
+            if ($handlerFailed) {
+                if (-not $process.HasExited) {
+                    Stop-ProcessTree -Process $process
+                }
+                throw "OUTPUT_HANDLER_FAILED: process output could not be sanitized ($handlerFailureType)."
+            }
+            if (-not $process.HasExited -or -not $stdoutComplete -or -not $stderrComplete) {
+                Start-Sleep -Milliseconds 10
+            }
         }
 
         if (-not $timedOut -and -not $cancelled) {
@@ -152,8 +223,8 @@ function Invoke-ControlledProcess {
             $terminationVerified = $process.HasExited
         }
 
-        $stdout = Protect-ProcessText -Text $stdoutTask.GetAwaiter().GetResult() -Secrets $Secrets
-        $stderr = Protect-ProcessText -Text $stderrTask.GetAwaiter().GetResult() -Secrets $Secrets
+        $stdout = $stdoutLines -join [Environment]::NewLine
+        $stderr = $stderrLines -join [Environment]::NewLine
         $exitCode = if ($timedOut -or $cancelled) { -1 } else { $process.ExitCode }
         $errorSummary = if ($timedOut) {
             "TIMEOUT: $displayCommand"

@@ -218,6 +218,140 @@ function Test-AndroidLintArtifacts {
         -Findings @($findings) -ReportArtifacts @($reportArtifacts)
 }
 
+function ConvertFrom-TruffleHogJsonLine {
+    param(
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Line,
+        [Parameter(Mandatory)][string]$ProjectRoot
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Line)) {
+        return $null
+    }
+    try {
+        $record = $Line | ConvertFrom-Json -Depth 100 -ErrorAction Stop
+    }
+    catch {
+        throw "TRUFFLEHOG_JSON_INVALID"
+    }
+
+    $data = $record.SourceMetadata.Data
+    $gitSource = if ($null -ne $data.PSObject.Properties["Git"]) { $data.Git } else { $null }
+    $filesystemSource = if ($null -ne $data.PSObject.Properties["Filesystem"]) { $data.Filesystem } else { $null }
+    $source = if ($null -ne $gitSource) { $gitSource } elseif ($null -ne $filesystemSource) { $filesystemSource } else { $null }
+    if ($null -eq $source) {
+        throw "TRUFFLEHOG_JSON_INVALID"
+    }
+    $path = [string]$source.file
+    if ([string]::IsNullOrWhiteSpace($path)) {
+        throw "TRUFFLEHOG_JSON_INVALID"
+    }
+    if ([IO.Path]::IsPathRooted($path)) {
+        $path = [IO.Path]::GetRelativePath($ProjectRoot, $path)
+    }
+    $path = $path.Replace("\", "/")
+    if ($path -match '(^|/)[.][.](/|$)') {
+        throw "TRUFFLEHOG_JSON_INVALID"
+    }
+
+    return [pscustomobject][ordered]@{
+        detector = [string]$record.DetectorName
+        findingId = [guid]::NewGuid().ToString("N")
+        path = $path
+        line = if ($null -eq $source.PSObject.Properties["line"]) { 0 } else { [int]$source.line }
+        verified = [bool]$record.Verified
+        commit = if ($null -eq $gitSource) { "" } else { [string]$gitSource.commit }
+    }
+}
+
+function Invoke-SafeTruffleHogScan {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$ProjectRoot,
+        [Parameter(Mandatory)][string]$StagingRoot,
+        [Parameter(Mandatory)][string]$RunId,
+        [Parameter(Mandatory)][string]$Executable,
+        [string[]]$Arguments = @(),
+        [hashtable]$Environment = @{},
+        [Parameter(Mandatory)][string]$ToolVersion,
+        [timespan]$Timeout = (Get-ProjectCheckTimeout -CheckType StaticAnalysis)
+    )
+
+    if (-not (Test-PathWithinRoot -Path $StagingRoot -Root (Join-Path $ProjectRoot "reports\.staging"))) {
+        throw "TruffleHog staging root is outside reports/.staging."
+    }
+    New-Item -ItemType Directory -Force -Path $StagingRoot | Out-Null
+    $startedAt = [datetimeoffset]::UtcNow
+    $project = Split-Path -Leaf ([IO.Path]::GetFullPath($ProjectRoot).TrimEnd("\", "/"))
+    $findings = [Collections.Generic.List[object]]::new()
+    $convertLine = ${function:ConvertFrom-TruffleHogJsonLine}
+    $lineHandler = {
+        param([string]$Line)
+
+        $finding = & $convertLine -Line $Line -ProjectRoot $ProjectRoot
+        if ($null -eq $finding) {
+            return $null
+        }
+        $findings.Add($finding)
+        return ($finding | ConvertTo-Json -Compress -Depth 10)
+    }.GetNewClosure()
+
+    try {
+        $processResult = Invoke-ControlledProcess `
+            -FilePath $Executable `
+            -Arguments $Arguments `
+            -Environment $Environment `
+            -WorkingDirectory $ProjectRoot `
+            -Timeout $Timeout `
+            -StdoutLineHandler $lineHandler `
+            -StderrLineHandler $lineHandler
+    }
+    catch {
+        return New-SafetyResult -State ERROR -ReasonCode REPORT_INVALID -Project $project -RunId $RunId `
+            -StartedAt $startedAt -Tool "TruffleHog" -ToolVersion $ToolVersion `
+            -Summary "TruffleHog output could not be parsed safely: $($_.Exception.Message)" `
+            -DisplayCommand "trufflehog filesystem --json --no-update --fail"
+    }
+
+    if ($processResult.timedOut) {
+        return New-SafetyResult -State ERROR -ReasonCode TIMEOUT -Project $project -RunId $RunId `
+            -StartedAt $startedAt -Tool "TruffleHog" -ToolVersion $ToolVersion `
+            -Summary "TruffleHog timed out." -DisplayCommand $processResult.displayCommand
+    }
+    if ($processResult.exitCode -notin @(0, 183)) {
+        return New-SafetyResult -State ERROR -ReasonCode PROCESS_FAILED -Project $project -RunId $RunId `
+            -StartedAt $startedAt -Tool "TruffleHog" -ToolVersion $ToolVersion `
+            -Summary "TruffleHog process failed." -DisplayCommand $processResult.displayCommand
+    }
+
+    $jsonPath = Join-Path $StagingRoot "trufflehog.jsonl"
+    $textPath = Join-Path $StagingRoot "trufflehog.txt"
+    $safeJsonLines = @($findings | ForEach-Object { $_ | ConvertTo-Json -Compress -Depth 10 })
+    Set-Content -LiteralPath $jsonPath -Encoding utf8 -Value $safeJsonLines
+    $textLines = @(
+        "TruffleHog $ToolVersion"
+        "Run: $RunId"
+        "Findings: $($findings.Count)"
+    )
+    foreach ($finding in $findings) {
+        $textLines += "{0} {1}:{2} verified={3} commit={4} id={5}" -f `
+            $finding.detector, $finding.path, $finding.line, $finding.verified, $finding.commit, $finding.findingId
+    }
+    Set-Content -LiteralPath $textPath -Encoding utf8 -Value $textLines
+
+    $state = if ($processResult.exitCode -eq 183 -or $findings.Count -gt 0) { "FINDINGS" } else { "CLEAN" }
+    $reasonCode = if ($state -eq "FINDINGS") { "FINDINGS_PRESENT" } else { "CLEAN" }
+    return New-SafetyResult -State $state -ReasonCode $reasonCode -Project $project -RunId $RunId `
+        -StartedAt $startedAt -Tool "TruffleHog" -ToolVersion $ToolVersion `
+        -Summary "TruffleHog output was sanitized in memory before publication." `
+        -Findings @($findings) `
+        -ReportArtifacts @(
+            [IO.Path]::GetRelativePath($ProjectRoot, $jsonPath).Replace("\", "/"),
+            [IO.Path]::GetRelativePath($ProjectRoot, $textPath).Replace("\", "/")
+        ) `
+        -DisplayCommand $processResult.displayCommand
+}
+
 Export-ModuleMember -Function @(
     "Test-AndroidLintArtifacts"
+    "Invoke-SafeTruffleHogScan"
 )
