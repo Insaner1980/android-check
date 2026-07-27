@@ -537,6 +537,65 @@ exit 0
         -History -CommitRange "main..HEAD" 2>&1
     Assert-Equal 0 $LASTEXITCODE "Julkisen ss -History -PlanOnly epäonnistui."
     Assert-True (($entryHistoryPlan | Out-String) -match "main[.][.]HEAD") "Julkinen ss -History ei raportoi commit-aluetta."
+
+    $secretToolDirectory = Join-Path $temporaryRoot "fake-secret-tools"
+    New-Item -ItemType Directory -Force -Path $secretToolDirectory | Out-Null
+    Set-Content -LiteralPath (Join-Path $secretToolDirectory "gitleaks.cmd") -Encoding ascii -Value @(
+        "@echo off",
+        "exit /b 0"
+    )
+    Set-Content -LiteralPath (Join-Path $secretToolDirectory "semgrep.cmd") -Encoding ascii -Value @(
+        "@echo off",
+        "exit /b 0"
+    )
+    $pwshExecutable = (Get-Command pwsh.exe).Source
+    $originalPath = $env:PATH
+    $originalTruffleExecutable = $env:ANDROID_CHECK_TRUFFLEHOG_EXECUTABLE
+    $originalTruffleMarker = $env:TRUFFLEHOG_SCAN_MARKER
+    $originalTruffleVersion = $env:TRUFFLEHOG_FAKE_VERSION
+    try {
+        $env:PATH = "$secretToolDirectory;$env:SystemRoot\System32"
+        $env:ANDROID_CHECK_TRUFFLEHOG_EXECUTABLE = $null
+        $missingTruffleOutput = & $pwshExecutable -NoProfile -File $entryPoint `
+            -ProjectCheckCommand "secret-scan" -Root $temporaryRoot 2>&1
+        Assert-Equal 2 $LASTEXITCODE "Puuttuva TruffleHog ei palauttanut julkisesta ss-entrypointista exit 2:ta."
+        Assert-True (
+            ($missingTruffleOutput | Out-String) -match "TOOL_MISSING"
+        ) "Puuttuva TruffleHog ei raportoinut TOOL_MISSING-syykoodia."
+
+        $truffleVersionScript = Join-Path $secretToolDirectory "trufflehog.ps1"
+        $truffleScanMarker = Join-Path $temporaryRoot "trufflehog-scan-marker.txt"
+        $env:TRUFFLEHOG_SCAN_MARKER = $truffleScanMarker
+        $env:TRUFFLEHOG_FAKE_VERSION = "3.95.0"
+        Set-Content -LiteralPath $truffleVersionScript -Encoding utf8 -Value @'
+param([Parameter(ValueFromRemainingArguments = $true)][string[]]$Remaining)
+if ($Remaining -contains "--version") {
+    [Console]::Out.WriteLine($env:TRUFFLEHOG_FAKE_VERSION)
+    exit 0
+}
+Add-Content -LiteralPath $env:TRUFFLEHOG_SCAN_MARKER -Value "scan"
+exit 0
+'@
+        $env:ANDROID_CHECK_TRUFFLEHOG_EXECUTABLE = $truffleVersionScript
+        $wrongVersionOutput = & $pwshExecutable -NoProfile -File $entryPoint `
+            -ProjectCheckCommand "secret-scan" -Root $temporaryRoot 2>&1
+        Assert-Equal 2 $LASTEXITCODE "Väärä TruffleHog-versio ei palauttanut ERROR/2:ta."
+        Assert-True (
+            ($wrongVersionOutput | Out-String) -match "TOOL_VERSION_MISMATCH"
+        ) "Väärän version syykoodi puuttuu. Output: $($wrongVersionOutput | Out-String)"
+        Assert-True (-not (Test-Path -LiteralPath $truffleScanMarker)) "Väärän version TruffleHog käynnisti skannauksen."
+
+        $env:TRUFFLEHOG_FAKE_VERSION = "3.96.0"
+        $acceptedVersionOutput = & $pwshExecutable -NoProfile -File $entryPoint `
+            -ProjectCheckCommand "secret-scan" -Root $temporaryRoot 2>&1
+        Assert-True (Test-Path -LiteralPath $truffleScanMarker -PathType Leaf) "Lukitun version TruffleHog ei käynnistänyt skannausta."
+    }
+    finally {
+        $env:PATH = $originalPath
+        $env:ANDROID_CHECK_TRUFFLEHOG_EXECUTABLE = $originalTruffleExecutable
+        $env:TRUFFLEHOG_SCAN_MARKER = $originalTruffleMarker
+        $env:TRUFFLEHOG_FAKE_VERSION = $originalTruffleVersion
+    }
 }
 finally {
     if (Test-Path -LiteralPath $temporaryRoot) {

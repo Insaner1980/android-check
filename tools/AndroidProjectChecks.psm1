@@ -1,5 +1,7 @@
 $safetyModulePath = Join-Path $PSScriptRoot "ProjectCheckSafety.psm1"
 Import-Module $safetyModulePath -Force -Scope Local -ErrorAction Stop
+$coreModulePath = Join-Path $PSScriptRoot "ProjectCheckCore.psm1"
+Import-Module $coreModulePath -Force -Scope Local -ErrorAction Stop
 
 $script:CommandNames = @{
     "lint-check"       = "lint-check"
@@ -1597,7 +1599,65 @@ function Invoke-TruffleHogScan {
         $tool = Resolve-TruffleHogExecutable -Context $Context
     }
     catch {
-        return New-SkipResult -Context $Context -Name "trufflehog" -ReportName "trufflehog.txt" -Reason "trufflehogia ei voitu asentaa: $($_.Exception.Message)" -InstallCommand "Lataa uusin trufflehog_windows_*.tar.gz osoitteesta https://github.com/trufflesecurity/trufflehog/releases ja lisaa se PATHiin."
+        $reportPath = Join-Path $Context.ReportsDir "trufflehog.txt"
+        Ensure-ReportsDir -Context $Context
+        Set-Content -LiteralPath $reportPath -Encoding utf8 -Value @(
+            "TruffleHog"
+            "State: ERROR"
+            "Reason: TOOL_MISSING"
+            "Summary: Lukittua TruffleHog-asennusta ei löytynyt."
+        )
+        Write-Host "trufflehog: ERROR/2 TOOL_MISSING - lukittua asennusta ei löytynyt."
+        return New-CheckResult -Name "trufflehog" -Report $reportPath -ExitCode 2
+    }
+
+    $lockPath = Join-Path $PSScriptRoot "..\config\tools.lock.json"
+    try {
+        $toolLock = Import-ProjectCheckToolLock -Path $lockPath
+        $lockedTool = @($toolLock.artifacts | Where-Object id -eq "trufflehog")
+        if ($lockedTool.Count -ne 1) {
+            throw "TruffleHog lock entry is missing."
+        }
+        $isCommandScript = [IO.Path]::GetExtension($tool) -in @(".cmd", ".bat")
+        $isPowerShellScript = [IO.Path]::GetExtension($tool) -eq ".ps1"
+        $versionCommand = if ($isPowerShellScript) {
+            @((Join-Path $PSHOME "pwsh.exe"), "-NoProfile", "-File", $tool, "--version")
+        } elseif ($isCommandScript) {
+            @($env:ComSpec, "/d", "/s", "/c", ('"{0}" --version' -f $tool))
+        } else {
+            @($tool, "--version")
+        }
+        $versionArtifact = [pscustomobject][ordered]@{
+            id = [string]$lockedTool[0].id
+            version = [string]$lockedTool[0].version
+            sourceUrl = [string]$lockedTool[0].sourceUrl
+            artifactName = [string]$lockedTool[0].artifactName
+            sha256 = [string]$lockedTool[0].sha256
+            os = @($lockedTool[0].os)
+            architectures = @($lockedTool[0].architectures)
+            versionCommand = $versionCommand
+        }
+        $versionResult = Test-LockedPathToolVersion -Artifact $versionArtifact
+    }
+    catch {
+        $reasonCode = if ($_.Exception.Data["reasonCode"]) {
+            [string]$_.Exception.Data["reasonCode"]
+        } elseif ($_.Exception.Message -match "TOOL_VERSION_MISMATCH") {
+            "TOOL_VERSION_MISMATCH"
+        } else {
+            "TOOL_MISSING"
+        }
+        $reportPath = Join-Path $Context.ReportsDir "trufflehog.txt"
+        Ensure-ReportsDir -Context $Context
+        Set-Content -LiteralPath $reportPath -Encoding utf8 -Value @(
+            "TruffleHog"
+            "State: ERROR"
+            "Reason: $reasonCode"
+            "Summary: TruffleHog-version validointi epäonnistui."
+        )
+        $safeErrorPrefix = ($_.Exception.Message -split ":", 2)[0]
+        Write-Host "trufflehog: ERROR/2 $reasonCode - version validointi epäonnistui ($($_.Exception.GetType().Name)/$safeErrorPrefix)."
+        return New-CheckResult -Name "trufflehog" -Report $reportPath -ExitCode 2
     }
 
     $supportFiles = New-SecretScanSupportFiles -Context $Context
@@ -1618,13 +1678,27 @@ function Invoke-TruffleHogScan {
     )
     $runId = "trufflehog-$([guid]::NewGuid().ToString('N'))"
     $stagingRoot = Join-Path $Context.ReportsDir ".staging\$runId"
+    $scanExecutable = if ($isPowerShellScript) {
+        Join-Path $PSHOME "pwsh.exe"
+    } elseif ($isCommandScript) {
+        $env:ComSpec
+    } else {
+        $tool
+    }
+    $scanArguments = if ($isPowerShellScript) {
+        @("-NoProfile", "-File", $tool) + $args
+    } elseif ($isCommandScript) {
+        @("/d", "/s", "/c", (Join-CommandText -Executable $tool -Arguments $args))
+    } else {
+        $args
+    }
     $result = Invoke-SafeTruffleHogScan `
         -ProjectRoot $Context.Root `
         -StagingRoot $stagingRoot `
         -RunId $runId `
-        -Executable $tool `
-        -Arguments $args `
-        -ToolVersion "3.96.0"
+        -Executable $scanExecutable `
+        -Arguments $scanArguments `
+        -ToolVersion $versionResult.toolVersion
     Ensure-ReportsDir -Context $Context
     $reportPath = Join-Path $Context.ReportsDir "trufflehog.txt"
     $jsonPath = Join-Path $Context.ReportsDir "trufflehog.jsonl"
@@ -1640,7 +1714,7 @@ function Invoke-TruffleHogScan {
         )
     } else {
         Set-Content -LiteralPath $reportPath -Encoding utf8 -Value @(
-            "TruffleHog 3.96.0"
+            "TruffleHog $($versionResult.toolVersion)"
             "State: $($result.state)"
             "Reason: $($result.reasonCode)"
             "Summary: $($result.summary)"
