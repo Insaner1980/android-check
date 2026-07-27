@@ -1588,6 +1588,58 @@ function Invoke-GitleaksScan {
     return New-CheckResult -Name "gitleaks" -Report $reportPath -ExitCode $code
 }
 
+function Resolve-GitCommitRange {
+    param(
+        [Parameter(Mandatory)][string]$Root,
+        [Parameter(Mandatory)][string]$CommitRange
+    )
+
+    $rangeParts = @($CommitRange -split '\.\.')
+    if (
+        $rangeParts.Count -ne 2 -or
+        $CommitRange.Contains("...") -or
+        [string]::IsNullOrWhiteSpace($rangeParts[0]) -or
+        [string]::IsNullOrWhiteSpace($rangeParts[1])
+    ) {
+        throw "COMMIT_RANGE_INVALID"
+    }
+
+    $gitCommand = Get-Command git.exe -CommandType Application -ErrorAction SilentlyContinue
+    if ($null -eq $gitCommand) {
+        throw "GIT_MISSING"
+    }
+
+    $resolvedCommits = [Collections.Generic.List[string]]::new()
+    foreach ($reference in $rangeParts) {
+        $result = Invoke-ControlledProcess `
+            -FilePath $gitCommand.Source `
+            -Arguments @(
+                "-C"
+                $Root
+                "rev-parse"
+                "--verify"
+                "--end-of-options"
+                "$($reference.Trim())^{commit}"
+            ) `
+            -WorkingDirectory $Root `
+            -Timeout (Get-ProjectCheckTimeout -CheckType Resolver)
+        if ($result.exitCode -ne 0 -or $result.timedOut -or $result.cancelled) {
+            throw "COMMIT_RANGE_REF_INVALID"
+        }
+
+        $commit = $result.stdout.Trim()
+        if ($commit -notmatch '\A[0-9a-fA-F]{40,64}\z') {
+            throw "COMMIT_RANGE_REF_INVALID"
+        }
+        $resolvedCommits.Add($commit.ToLowerInvariant())
+    }
+
+    return [pscustomobject][ordered]@{
+        start = $resolvedCommits[0]
+        end = $resolvedCommits[1]
+    }
+}
+
 function Invoke-TruffleHogScan {
     param(
         [Parameter(Mandatory)]$Context,
@@ -1660,10 +1712,35 @@ function Invoke-TruffleHogScan {
         return New-CheckResult -Name "trufflehog" -Report $reportPath -ExitCode 2
     }
 
+    $resolvedCommitRange = $null
+    if ($History) {
+        try {
+            $resolvedCommitRange = Resolve-GitCommitRange -Root $Context.Root -CommitRange $CommitRange
+        }
+        catch {
+            $reportPath = Join-Path $Context.ReportsDir "trufflehog.txt"
+            Ensure-ReportsDir -Context $Context
+            Set-Content -LiteralPath $reportPath -Encoding utf8 -Value @(
+                "TruffleHog $($versionResult.toolVersion)"
+                "State: ERROR"
+                "Reason: COMMIT_RANGE_INVALID"
+                "Summary: Commit-alueen molempia viitteitä ei voitu validoida commit-objekteiksi."
+            )
+            Write-Host "trufflehog: ERROR/2 COMMIT_RANGE_INVALID - commit-alueen validointi epäonnistui."
+            return New-CheckResult -Name "trufflehog" -Report $reportPath -ExitCode 2
+        }
+    }
+
     $supportFiles = New-SecretScanSupportFiles -Context $Context
     $args = if ($History) {
-        $rangeStart = ($CommitRange -split '[.][.]', 2)[0]
-        @("git", "file://$($Context.Root.Replace('\', '/'))", "--since-commit", $rangeStart)
+        @(
+            "git"
+            "file://$($Context.Root.Replace('\', '/'))"
+            "--since-commit"
+            $resolvedCommitRange.start
+            "--branch"
+            $resolvedCommitRange.end
+        )
     } else {
         @("filesystem", ".")
     }
@@ -1707,7 +1784,10 @@ function Invoke-TruffleHogScan {
         Copy-Item -LiteralPath (Join-Path $stagingRoot "trufflehog.jsonl") -Destination $jsonPath -Force
         Add-Content -LiteralPath $reportPath -Encoding utf8 -Value (
             if ($History) {
-                @("Scope: git-history", "Commit range: $CommitRange")
+                @(
+                    "Scope: git-history"
+                    "Commit range: $($resolvedCommitRange.start)..$($resolvedCommitRange.end)"
+                )
             } else {
                 "Scope: worktree"
             }

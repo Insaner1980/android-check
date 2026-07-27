@@ -549,12 +549,14 @@ exit 0
         "exit /b 0"
     )
     $pwshExecutable = (Get-Command pwsh.exe).Source
+    $gitExecutable = (Get-Command git.exe).Source
+    $gitDirectory = Split-Path -Parent $gitExecutable
     $originalPath = $env:PATH
     $originalTruffleExecutable = $env:ANDROID_CHECK_TRUFFLEHOG_EXECUTABLE
     $originalTruffleMarker = $env:TRUFFLEHOG_SCAN_MARKER
     $originalTruffleVersion = $env:TRUFFLEHOG_FAKE_VERSION
     try {
-        $env:PATH = "$secretToolDirectory;$env:SystemRoot\System32"
+        $env:PATH = "$secretToolDirectory;$gitDirectory;$env:SystemRoot\System32"
         $env:ANDROID_CHECK_TRUFFLEHOG_EXECUTABLE = $null
         $missingTruffleOutput = & $pwshExecutable -NoProfile -File $entryPoint `
             -ProjectCheckCommand "secret-scan" -Root $temporaryRoot 2>&1
@@ -573,7 +575,7 @@ if ($Remaining -contains "--version") {
     [Console]::Out.WriteLine($env:TRUFFLEHOG_FAKE_VERSION)
     exit 0
 }
-Add-Content -LiteralPath $env:TRUFFLEHOG_SCAN_MARKER -Value "scan"
+$Remaining | ConvertTo-Json -Compress | Set-Content -LiteralPath $env:TRUFFLEHOG_SCAN_MARKER -Encoding utf8
 exit 0
 '@
         $env:ANDROID_CHECK_TRUFFLEHOG_EXECUTABLE = $truffleVersionScript
@@ -589,6 +591,36 @@ exit 0
         $acceptedVersionOutput = & $pwshExecutable -NoProfile -File $entryPoint `
             -ProjectCheckCommand "secret-scan" -Root $temporaryRoot 2>&1
         Assert-True (Test-Path -LiteralPath $truffleScanMarker -PathType Leaf) "Lukitun version TruffleHog ei käynnistänyt skannausta."
+
+        & $gitExecutable -C $temporaryRoot init --quiet
+        & $gitExecutable -C $temporaryRoot config user.name "Safety Test"
+        & $gitExecutable -C $temporaryRoot config user.email "safety@example.invalid"
+        Set-Content -LiteralPath (Join-Path $temporaryRoot "range.txt") -Encoding utf8 -Value "A"
+        & $gitExecutable -C $temporaryRoot add -- range.txt
+        & $gitExecutable -C $temporaryRoot commit --quiet -m "A"
+        $rangeStart = (& $gitExecutable -C $temporaryRoot rev-parse HEAD).Trim()
+        Set-Content -LiteralPath (Join-Path $temporaryRoot "range.txt") -Encoding utf8 -Value "B"
+        & $gitExecutable -C $temporaryRoot add -- range.txt
+        & $gitExecutable -C $temporaryRoot commit --quiet -m "B"
+        $rangeEnd = (& $gitExecutable -C $temporaryRoot rev-parse HEAD).Trim()
+        Remove-Item -LiteralPath $truffleScanMarker -Force
+
+        $historyRunOutput = & $pwshExecutable -NoProfile -File $entryPoint `
+            -ProjectCheckCommand "secret-scan" -Root $temporaryRoot `
+            -History -CommitRange "$rangeStart..$rangeEnd" 2>&1
+        Assert-Equal 0 $LASTEXITCODE "Validoitu ss -History -ajo epäonnistui."
+        $historyArguments = @(Get-Content -Raw -LiteralPath $truffleScanMarker | ConvertFrom-Json)
+        Assert-True ($historyArguments -contains "--since-commit") "Historia-ajosta puuttuu range-alkuargumentti."
+        Assert-True ($historyArguments -contains $rangeStart) "Historia-ajo ei käytä validoitua A-committia."
+        Assert-True ($historyArguments -contains "--branch") "Historia-ajosta puuttuu range-end-rajaus."
+        Assert-True ($historyArguments -contains $rangeEnd) "Historia-ajo ei skannaa täsmälleen B-committiin."
+
+        Remove-Item -LiteralPath $truffleScanMarker -Force
+        $invalidHistoryOutput = & $pwshExecutable -NoProfile -File $entryPoint `
+            -ProjectCheckCommand "secret-scan" -Root $temporaryRoot `
+            -History -CommitRange "missing-ref..$rangeEnd" 2>&1
+        Assert-Equal 2 $LASTEXITCODE "Puuttuva history-ref ei palauttanut ERROR/2:ta."
+        Assert-True (-not (Test-Path -LiteralPath $truffleScanMarker)) "Puuttuva history-ref käynnisti TruffleHogin."
     }
     finally {
         $env:PATH = $originalPath
