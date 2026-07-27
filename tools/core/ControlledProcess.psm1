@@ -132,12 +132,12 @@ function Invoke-ControlledProcess {
         }
         $stdoutLines = [Collections.Generic.List[string]]::new()
         $stderrLines = [Collections.Generic.List[string]]::new()
+        $rawStdoutLines = [Collections.Generic.List[string]]::new()
+        $rawStderrLines = [Collections.Generic.List[string]]::new()
         $stdoutComplete = $false
         $stderrComplete = $false
         $stdoutTask = $process.StandardOutput.ReadLineAsync()
         $stderrTask = $process.StandardError.ReadLineAsync()
-        $handlerFailed = $false
-        $handlerFailureType = "Unknown"
 
         while (-not $process.HasExited -or -not $stdoutComplete -or -not $stderrComplete) {
             if ($CancellationToken.IsCancellationRequested) {
@@ -157,26 +157,8 @@ function Invoke-ControlledProcess {
                     $stdoutComplete = $true
                 }
                 else {
-                    try {
-                        $safeLines = if ($null -eq $StdoutLineHandler) {
-                            @(Protect-ProcessText -Text $line -Secrets $Secrets)
-                        }
-                        else {
-                            @(& $StdoutLineHandler $line)
-                        }
-                        foreach ($safeLine in $safeLines) {
-                            if ($null -ne $safeLine) {
-                                $stdoutLines.Add((Protect-ProcessText -Text ([string]$safeLine) -Secrets $Secrets))
-                            }
-                        }
-                    }
-                    catch {
-                        $handlerFailed = $true
-                        $handlerFailureType = $_.Exception.GetType().Name
-                    }
-                    if (-not $handlerFailed) {
-                        $stdoutTask = $process.StandardOutput.ReadLineAsync()
-                    }
+                    $rawStdoutLines.Add($line)
+                    $stdoutTask = $process.StandardOutput.ReadLineAsync()
                 }
             }
             if (-not $stderrComplete -and $stderrTask.IsCompleted) {
@@ -185,33 +167,9 @@ function Invoke-ControlledProcess {
                     $stderrComplete = $true
                 }
                 else {
-                    try {
-                        $safeLines = if ($null -eq $StderrLineHandler) {
-                            @(Protect-ProcessText -Text $line -Secrets $Secrets)
-                        }
-                        else {
-                            @(& $StderrLineHandler $line)
-                        }
-                        foreach ($safeLine in $safeLines) {
-                            if ($null -ne $safeLine) {
-                                $stderrLines.Add((Protect-ProcessText -Text ([string]$safeLine) -Secrets $Secrets))
-                            }
-                        }
-                    }
-                    catch {
-                        $handlerFailed = $true
-                        $handlerFailureType = $_.Exception.GetType().Name
-                    }
-                    if (-not $handlerFailed) {
-                        $stderrTask = $process.StandardError.ReadLineAsync()
-                    }
+                    $rawStderrLines.Add($line)
+                    $stderrTask = $process.StandardError.ReadLineAsync()
                 }
-            }
-            if ($handlerFailed) {
-                if (-not $process.HasExited) {
-                    Stop-ProcessTree -Process $process
-                }
-                throw "OUTPUT_HANDLER_FAILED: process output could not be sanitized ($handlerFailureType)."
             }
             if (-not $process.HasExited -or -not $stdoutComplete -or -not $stderrComplete) {
                 Start-Sleep -Milliseconds 10
@@ -221,6 +179,39 @@ function Invoke-ControlledProcess {
         if (-not $timedOut -and -not $cancelled) {
             $process.WaitForExit()
             $terminationVerified = $process.HasExited
+        }
+
+        if (-not $timedOut -and -not $cancelled) {
+            try {
+                foreach ($line in $rawStdoutLines) {
+                    $safeLines = if ($null -eq $StdoutLineHandler) {
+                        @(Protect-ProcessText -Text $line -Secrets $Secrets)
+                    } else {
+                        @(& $StdoutLineHandler $line)
+                    }
+                    foreach ($safeLine in $safeLines) {
+                        if ($null -ne $safeLine) {
+                            $stdoutLines.Add((Protect-ProcessText -Text ([string]$safeLine) -Secrets $Secrets))
+                        }
+                    }
+                }
+                foreach ($line in $rawStderrLines) {
+                    $safeLines = if ($null -eq $StderrLineHandler) {
+                        @(Protect-ProcessText -Text $line -Secrets $Secrets)
+                    } else {
+                        @(& $StderrLineHandler $line)
+                    }
+                    foreach ($safeLine in $safeLines) {
+                        if ($null -ne $safeLine) {
+                            $stderrLines.Add((Protect-ProcessText -Text ([string]$safeLine) -Secrets $Secrets))
+                        }
+                    }
+                }
+            }
+            catch {
+                $handlerFailureType = $_.Exception.GetType().Name
+                throw "OUTPUT_HANDLER_FAILED: process output could not be sanitized ($handlerFailureType)."
+            }
         }
 
         $stdout = $stdoutLines -join [Environment]::NewLine

@@ -281,6 +281,61 @@ Start-Sleep -Seconds 30
         $cancellation.Dispose()
     }
 
+    $slowHandlerScript = Join-Path $processTestRoot "slow-handler.ps1"
+    Set-Content -LiteralPath $slowHandlerScript -Encoding utf8 -Value @'
+[string]$RawValue = $env:PROJECT_CHECK_HANDLER_RAW
+[Console]::Out.WriteLine($RawValue)
+Start-Sleep -Seconds 30
+'@
+    $slowHandlerRawValue = "handler-raw-$([guid]::NewGuid().ToString('N'))"
+    $slowLineHandler = {
+        param([string]$Line)
+        Start-Sleep -Seconds 2
+        return $Line
+    }
+
+    # Rikkoontuminen: synkroninen streaming-handler ohittaa 500 ms timeout-rajan ja julkaisee raakasisällön.
+    $slowTimeoutWatch = [Diagnostics.Stopwatch]::StartNew()
+    $slowTimeoutResult = Invoke-ControlledProcess `
+        -FilePath $pwshPath `
+        -Arguments @("-NoProfile", "-File", $slowHandlerScript) `
+        -Environment @{ PROJECT_CHECK_HANDLER_RAW = $slowHandlerRawValue } `
+        -Timeout (New-TimeSpan -Milliseconds 500) `
+        -StdoutLineHandler $slowLineHandler
+    $slowTimeoutWatch.Stop()
+    Assert-True $slowTimeoutResult.timedOut "Hitaan handlerin prosessia ei merkitty aikakatkaistuksi."
+    Assert-True $slowTimeoutResult.terminationVerified "Hitaan handlerin timeout ei varmistanut prosessin päättymistä."
+    Assert-True ($slowTimeoutWatch.ElapsedMilliseconds -lt 1500) "Hidas handler viivästytti 500 ms timeoutia yli hyväksytyn rajan."
+    Assert-True (
+        -not (($slowTimeoutResult | ConvertTo-Json -Depth 8).Contains($slowHandlerRawValue, [StringComparison]::Ordinal))
+    ) "Timeout julkaisi handlerille annetun raakasisällön."
+    Assert-True ($slowTimeoutResult.errorSummary -match "^TIMEOUT:") "Timeout ei palauttanut geneeristä turvallista virhettä."
+
+    # Rikkoontuminen: synkroninen streaming-handler ohittaa cancellation-rajan ja julkaisee raakasisällön.
+    $slowCancellation = [Threading.CancellationTokenSource]::new()
+    try {
+        $slowCancellation.CancelAfter(500)
+        $slowCancellationWatch = [Diagnostics.Stopwatch]::StartNew()
+        $slowCancelResult = Invoke-ControlledProcess `
+            -FilePath $pwshPath `
+            -Arguments @("-NoProfile", "-File", $slowHandlerScript) `
+            -Environment @{ PROJECT_CHECK_HANDLER_RAW = $slowHandlerRawValue } `
+            -Timeout (New-TimeSpan -Seconds 10) `
+            -CancellationToken $slowCancellation.Token `
+            -StdoutLineHandler $slowLineHandler
+        $slowCancellationWatch.Stop()
+        Assert-True $slowCancelResult.cancelled "Hitaan handlerin prosessia ei merkitty peruutetuksi."
+        Assert-True $slowCancelResult.terminationVerified "Hitaan handlerin peruutus ei varmistanut prosessin päättymistä."
+        Assert-True ($slowCancellationWatch.ElapsedMilliseconds -lt 1500) "Hidas handler viivästytti cancellationia yli hyväksytyn rajan."
+        Assert-True (
+            -not (($slowCancelResult | ConvertTo-Json -Depth 8).Contains($slowHandlerRawValue, [StringComparison]::Ordinal))
+        ) "Cancellation julkaisi handlerille annetun raakasisällön."
+        Assert-True ($slowCancelResult.errorSummary -match "^CANCELLED:") "Cancellation ei palauttanut geneeristä turvallista virhettä."
+    }
+    finally {
+        $slowCancellation.Dispose()
+    }
+
     $secretScript = Join-Path $processTestRoot "secret.ps1"
     Set-Content -LiteralPath $secretScript -Encoding utf8 -Value @'
 param([string]$Secret)
