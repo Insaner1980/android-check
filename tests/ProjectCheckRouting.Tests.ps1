@@ -49,6 +49,8 @@ function New-FakeInstallation {
     $tools = New-Item -ItemType Directory -Force -Path (Join-Path $Path 'tools')
     if ($Type -eq 'Android') {
         Copy-Item -LiteralPath $modulePath -Destination (Join-Path $tools.FullName 'ProjectCheckRouting.psm1')
+        New-Item -ItemType File -Force -Path (Join-Path $tools.FullName 'ProjectCheckCore.psm1') | Out-Null
+        New-Item -ItemType File -Force -Path (Join-Path $tools.FullName 'AndroidProjectChecks.psm1') | Out-Null
         @'
 param([string]$ProjectCheckCommand, [string]$Root, [Parameter(ValueFromRemainingArguments)]$Remaining)
 [pscustomobject]@{ Type = 'Android'; Command = $ProjectCheckCommand; Root = $Root; Remaining = @($Remaining) } |
@@ -58,6 +60,7 @@ exit 0
 '@ | Set-Content -LiteralPath (Join-Path $tools.FullName 'InvokeProjectCheck.ps1')
     }
     else {
+        New-Item -ItemType File -Force -Path (Join-Path $tools.FullName 'WindowsProjectChecks.psm1') | Out-Null
         @'
 param([string]$Check, [string]$Root, [Parameter(ValueFromRemainingArguments)]$Remaining)
 [pscustomobject]@{ Type = 'Windows'; Command = $Check; Root = $Root; Remaining = @($Remaining) } |
@@ -125,6 +128,45 @@ try {
     Assert-Equal 'lint-check' $route.BackendCommand 'Androidin lc-komentokartta on väärä.'
     Assert-Equal (Join-Path $root 'tools\InvokeProjectCheck.ps1') $route.EntryPoint 'Android ei reitittynyt kanoniseen entrypointiin.'
     Assert-Equal 0 $route.ExitCode 'Kelvollisen Android-reitin exit-koodi on väärä.'
+
+    $aliasProject = New-TestDirectory 'routing-version-catalog-alias'
+    $tempRoots.Add($aliasProject)
+    New-Item -ItemType Directory -Force -Path (Join-Path $aliasProject 'app') | Out-Null
+    New-Item -ItemType File -Force -Path (Join-Path $aliasProject 'gradlew.bat') | Out-Null
+    Set-Content -LiteralPath (Join-Path $aliasProject 'settings.gradle.kts') -Value 'include(":app")'
+    Set-Content -LiteralPath (Join-Path $aliasProject 'app\build.gradle.kts') -Value 'plugins { alias(libs.plugins.android.application) }'
+    $aliasRoute = Resolve-ProjectCheckRoute -Root $aliasProject -Command 'lc' -AndroidCheckRoot $root -WindowsCheckRoot 'C:\missing'
+    Assert-Equal 'Android' $aliasRoute.ProjectType 'Version catalog -plugin-aliasia ei tunnistettu Android-moduuliksi.'
+
+    $conventionProject = New-TestDirectory 'routing-numeris-convention'
+    $tempRoots.Add($conventionProject)
+    New-Item -ItemType Directory -Force -Path (Join-Path $conventionProject 'feature') | Out-Null
+    New-Item -ItemType File -Force -Path (Join-Path $conventionProject 'gradlew') | Out-Null
+    Set-Content -LiteralPath (Join-Path $conventionProject 'settings.gradle.kts') -Value 'include(":feature")'
+    Set-Content -LiteralPath (Join-Path $conventionProject 'feature\build.gradle.kts') -Value 'plugins { id("numeris.android.compose.library") }'
+    $conventionRoute = Resolve-ProjectCheckRoute -Root $conventionProject -Command 'lc' -AndroidCheckRoot $root -WindowsCheckRoot 'C:\missing'
+    Assert-Equal 'Android' $conventionRoute.ProjectType 'Numeris-convention-pluginia ei tunnistettu Android-moduuliksi.'
+
+    $targetWorktreeRoot = Split-Path -Parent $root
+    foreach ($projectName in @(
+        'Anchor',
+        'Android-kotlin-starter',
+        'Corners_Apart_Android',
+        'dBcheck',
+        'DropHold',
+        'FrameFix',
+        'KnitTools',
+        'Numeris_Android',
+        'Phonecheck',
+        'runcheck'
+    )) {
+        $targetRoot = Join-Path $targetWorktreeRoot $projectName
+        Assert-True (Test-Path -LiteralPath $targetRoot -PathType Container) "Kohdeworktree $projectName puuttuu todellisesta resolver-testistä."
+        $targetRoute = Resolve-ProjectCheckRoute -Root $targetRoot -Command 'lc' -AndroidCheckRoot $root -WindowsCheckRoot 'C:\missing'
+        Assert-Equal 'Android' $targetRoute.ProjectType "Todellinen kohdeworktree $projectName ei luokittunut Androidiksi."
+        Assert-Equal $targetRoot $targetRoute.Root "Todellisen kohdeworktreen $projectName juuri muuttui."
+        Assert-Equal 0 $targetRoute.ExitCode "Todellisen kohdeworktreen $projectName resolveri ei onnistunut."
+    }
 
     $androidCommands = [ordered]@{
         lc = 'lint-check'
@@ -228,6 +270,27 @@ try {
     New-FakeInstallation -Path $siblingWindows -Type Windows -CapturePath ''
     $resolvedSibling = Resolve-AndroidCheckInstallation -WindowsCheckRoot $siblingWindows -DefaultRoot 'C:\missing-default'
     Assert-Equal $siblingAndroid $resolvedSibling 'Validoitua Android-check-sisarusta ei valittu.'
+
+    $fallbackParent = New-TestDirectory 'routing-broken-sibling'
+    $tempRoots.Add($fallbackParent)
+    $brokenSibling = Join-Path $fallbackParent 'Android-check'
+    New-Item -ItemType Directory -Force -Path (Join-Path $brokenSibling 'tools') | Out-Null
+    New-Item -ItemType File -Force -Path (Join-Path $brokenSibling 'tools\ProjectCheckRouting.psm1') | Out-Null
+    New-Item -ItemType File -Force -Path (Join-Path $brokenSibling 'tools\InvokeProjectCheck.ps1') | Out-Null
+    $fallbackWindows = Join-Path $fallbackParent 'Windows-check'
+    New-Item -ItemType Directory -Force -Path $fallbackWindows | Out-Null
+    $validDefault = Join-Path $fallbackParent 'valid-default'
+    New-FakeInstallation -Path $validDefault -Type Android -CapturePath ''
+    $fallbackResult = Resolve-AndroidCheckInstallation -WindowsCheckRoot $fallbackWindows -DefaultRoot $validDefault
+    Assert-Equal $validDefault $fallbackResult 'Rikkinäinen sisarus esti validoidun Android-check-oletuksen käytön.'
+
+    $incompleteInstall = Join-Path $fallbackParent 'incomplete-install'
+    New-Item -ItemType Directory -Force -Path (Join-Path $incompleteInstall 'tools') | Out-Null
+    Copy-Item -LiteralPath $modulePath -Destination (Join-Path $incompleteInstall 'tools\ProjectCheckRouting.psm1')
+    New-Item -ItemType File -Force -Path (Join-Path $incompleteInstall 'tools\InvokeProjectCheck.ps1') | Out-Null
+    $incompleteRoute = Resolve-ProjectCheckRoute -Root $android -Command 'lc' -AndroidCheckRoot $incompleteInstall -WindowsCheckRoot 'C:\missing'
+    Assert-Equal 2 $incompleteRoute.ExitCode 'Backend-moduuleiltaan vajaa Android-check-asennus hyväksyttiin.'
+    Assert-Equal 'ANDROID_CHECK_ROOT_INVALID' $incompleteRoute.ReasonCode 'Vajaan asennuksen syykoodi on väärä.'
 
     $profileFixture = New-TestDirectory 'routing-profile'
     $tempRoots.Add($profileFixture)

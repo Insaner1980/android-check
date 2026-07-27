@@ -53,25 +53,74 @@ $script:KnownCommands = @(
     'rst'
 )
 
-function Test-AndroidCheckInstallation {
-    param([Parameter(Mandatory)][string]$Root)
+function Test-ProjectCheckInstallation {
+    param(
+        [Parameter(Mandatory)][ValidateSet('Android', 'Windows')][string]$ProjectType,
+        [Parameter(Mandatory)][string]$Root
+    )
 
     if (-not (Test-Path -LiteralPath $Root -PathType Container)) {
         return $false
     }
-    return (
-        (Test-Path -LiteralPath (Join-Path $Root 'tools\ProjectCheckRouting.psm1') -PathType Leaf) -and
-        (Test-Path -LiteralPath (Join-Path $Root 'tools\InvokeProjectCheck.ps1') -PathType Leaf)
-    )
+
+    $requiredFiles = if ($ProjectType -eq 'Android') {
+        @(
+            'tools\ProjectCheckRouting.psm1'
+            'tools\ProjectCheckCore.psm1'
+            'tools\AndroidProjectChecks.psm1'
+            'tools\InvokeProjectCheck.ps1'
+        )
+    }
+    else {
+        @(
+            'tools\WindowsProjectChecks.psm1'
+            'tools\InvokeWindowsProjectCheck.ps1'
+        )
+    }
+
+    foreach ($relativePath in $requiredFiles) {
+        if (-not (Test-Path -LiteralPath (Join-Path $Root $relativePath) -PathType Leaf)) {
+            return $false
+        }
+    }
+    return $true
 }
 
-function Test-WindowsCheckInstallation {
-    param([Parameter(Mandatory)][string]$Root)
-
-    return (
-        (Test-Path -LiteralPath $Root -PathType Container) -and
-        (Test-Path -LiteralPath (Join-Path $Root 'tools\InvokeWindowsProjectCheck.ps1') -PathType Leaf)
+function Resolve-ProjectCheckInstallation {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][ValidateSet('Android', 'Windows')][string]$ProjectType,
+        [string]$ConfiguredRoot,
+        [string]$WindowsCheckRoot = $env:WINDOWS_CHECK_ROOT,
+        [string]$DefaultRoot
     )
+
+    $reasonCode = if ($ProjectType -eq 'Android') { 'ANDROID_CHECK_ROOT_INVALID' } else { 'WINDOWS_CHECK_ROOT_INVALID' }
+    if ([string]::IsNullOrWhiteSpace($DefaultRoot)) {
+        $DefaultRoot = if ($ProjectType -eq 'Android') { 'C:\Dev\Android-check' } else { 'C:\Dev\Windows-check' }
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($ConfiguredRoot)) {
+        if (-not (Test-ProjectCheckInstallation -ProjectType $ProjectType -Root $ConfiguredRoot)) {
+            throw "${reasonCode}: configured $ProjectType-check root is missing required backend modules."
+        }
+        return (Resolve-Path -LiteralPath $ConfiguredRoot).Path
+    }
+
+    $candidates = [Collections.Generic.List[string]]::new()
+    if ($ProjectType -eq 'Android' -and -not [string]::IsNullOrWhiteSpace($WindowsCheckRoot)) {
+        $windowsParent = Split-Path -Parent ([IO.Path]::GetFullPath($WindowsCheckRoot))
+        $candidates.Add((Join-Path $windowsParent 'Android-check'))
+    }
+    $candidates.Add($DefaultRoot)
+
+    foreach ($candidate in $candidates | Select-Object -Unique) {
+        if (Test-ProjectCheckInstallation -ProjectType $ProjectType -Root $candidate) {
+            return (Resolve-Path -LiteralPath $candidate).Path
+        }
+    }
+
+    throw "${reasonCode}: no validated $ProjectType-check installation was found."
 }
 
 function Resolve-AndroidCheckInstallation {
@@ -82,43 +131,21 @@ function Resolve-AndroidCheckInstallation {
         [string]$DefaultRoot = 'C:\Dev\Android-check'
     )
 
-    if (-not [string]::IsNullOrWhiteSpace($AndroidCheckRoot)) {
-        if (-not (Test-AndroidCheckInstallation -Root $AndroidCheckRoot)) {
-            throw 'ANDROID_CHECK_ROOT_INVALID: configured Android-check root is missing required entrypoints.'
-        }
-        return (Resolve-Path -LiteralPath $AndroidCheckRoot).Path
-    }
-
-    if (-not [string]::IsNullOrWhiteSpace($WindowsCheckRoot)) {
-        $windowsParent = Split-Path -Parent ([IO.Path]::GetFullPath($WindowsCheckRoot))
-        $sibling = Join-Path $windowsParent 'Android-check'
-        if (Test-AndroidCheckInstallation -Root $sibling) {
-            return (Resolve-Path -LiteralPath $sibling).Path
-        }
-    }
-
-    if (Test-AndroidCheckInstallation -Root $DefaultRoot) {
-        return (Resolve-Path -LiteralPath $DefaultRoot).Path
-    }
-
-    throw 'ANDROID_CHECK_ROOT_INVALID: no validated Android-check installation was found.'
+    return Resolve-ProjectCheckInstallation `
+        -ProjectType Android `
+        -ConfiguredRoot $AndroidCheckRoot `
+        -WindowsCheckRoot $WindowsCheckRoot `
+        -DefaultRoot $DefaultRoot
 }
 
 function Resolve-WindowsCheckInstallation {
     [CmdletBinding()]
     param([string]$WindowsCheckRoot = $env:WINDOWS_CHECK_ROOT)
 
-    $candidate = if ([string]::IsNullOrWhiteSpace($WindowsCheckRoot)) {
-        'C:\Dev\Windows-check'
-    }
-    else {
-        $WindowsCheckRoot
-    }
-
-    if (-not (Test-WindowsCheckInstallation -Root $candidate)) {
-        throw 'WINDOWS_CHECK_ROOT_INVALID: configured Windows-check root is missing its entrypoint.'
-    }
-    return (Resolve-Path -LiteralPath $candidate).Path
+    return Resolve-ProjectCheckInstallation `
+        -ProjectType Windows `
+        -ConfiguredRoot $WindowsCheckRoot `
+        -DefaultRoot 'C:\Dev\Windows-check'
 }
 
 function Test-AndroidModule {
@@ -129,6 +156,8 @@ function Test-AndroidModule {
         'com[.]android[.](?:application|library|dynamic-feature|test)'
         'org[.]jetbrains[.]kotlin[.](?:android|jvm|multiplatform)'
         'kotlin\s*\(\s*["''](?:android|jvm|multiplatform)["'']\s*\)'
+        'alias\s*\(\s*libs[.]plugins[.](?:android(?:[.][A-Za-z0-9_-]+)*|kotlin[.](?:android|jvm|multiplatform))\s*\)'
+        'id\s*\(\s*["''][A-Za-z0-9_-]+[.](?:android|kotlin)(?:[.][A-Za-z0-9_-]+)+["'']\s*\)'
     ) -join '|'
 
     foreach ($buildFile in Get-ChildItem -LiteralPath $Root -Recurse -File -ErrorAction SilentlyContinue |
@@ -283,6 +312,7 @@ function Resolve-ProjectCheckRoute {
 }
 
 Export-ModuleMember -Function @(
+    'Resolve-ProjectCheckInstallation'
     'Resolve-AndroidCheckInstallation'
     'Resolve-WindowsCheckInstallation'
     'Resolve-ProjectCheckRoute'

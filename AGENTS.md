@@ -14,7 +14,10 @@ ydinlogiikkaa ei kopioida kuluttajiin.
 
 - `tools/ProjectCheckRouting.psm1` omistaa Android-/Windows-projektin
   rakenteisen luokittelun, keskitetyn komentokartan ja validoitujen
-  tarkistusasennusten ratkaisemisen.
+  tarkistusasennusten ratkaisemisen. Yksi
+  `Resolve-ProjectCheckInstallation` validoi projektityyppikohtaiset
+  entrypointit ja backend-moduulit sekä jatkaa rikkinäisen sisaruksen
+  jälkeen seuraavaan dokumentoituun fallbackiin.
 - `tools/ProjectCheckCore.psm1` on ytimen ohut koostemoduuli.
 - `tools/core/ProjectCheckResult.psm1` omistaa rakenteiset vaihe- ja
   aggregaattitulokset.
@@ -37,6 +40,11 @@ Android-komennot `tools/InvokeProjectCheck.ps1`:lle tai Windows-komennot
 Windows-checkin entrypointille. Repo-local `tools/<komento>.ps1` ei ole
 projektityypin tunniste. Tukematon tai tuntematon reitti on aina
 `ERROR/2`, ei onnistunut ohitus.
+
+Android-moduulin rakennemerkkeihin kuuluvat suorat Android-/Kotlin-pluginit,
+version catalogin `libs.plugins.android.*`- ja Kotlin-aliasit sekä
+projektikohtaiset `.android.*`/`.kotlin.*`-convention-pluginit. Resolverin
+regressiotesti ajaa myös kaikki kymmenen ylläpidon kohdeworktreetä.
 
 ## Ytimen datavirta
 
