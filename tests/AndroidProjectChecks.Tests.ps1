@@ -84,7 +84,7 @@ try {
     Set-Content -LiteralPath (Join-Path $maskedNvdRoot "gradlew.bat") -Encoding ascii -Value @(
         '@echo off',
         'mkdir "%~dp0app\build\reports" 2>nul',
-        'echo ^<issues format="6" /^>>"%~dp0app\build\reports\lint-results-debug.xml"',
+        'echo ^<issues format="6" by="lint 9.3.0" /^>>"%~dp0app\build\reports\lint-results-debug.xml"',
         'echo task=%*',
         'echo NVD_API_KEY=%NVD_API_KEY%',
         'echo NVD_API_KEY=%NVD_API_KEY%>>"%~dp0nvd-env.txt"',
@@ -195,7 +195,7 @@ try {
     Set-Content -LiteralPath (Join-Path $highRiskLintRoot "gradlew.bat") -Encoding ascii -Value @(
         '@echo off',
         'mkdir "%~dp0app\build\reports" 2>nul',
-        'echo ^<issues format="6"^>^<issue id="DataExtractionRules" severity="Warning" message="Backup rules are missing"^>^<location file="app/src/main/AndroidManifest.xml" line="7" /^>^</issue^>^</issues^>>"%~dp0app\build\reports\lint-results-debug.xml"',
+        'echo ^<issues format="6" by="lint 9.3.0"^>^<issue id="DataExtractionRules" severity="Warning" message="Backup rules are missing"^>^<location file="app/src/main/AndroidManifest.xml" line="7" /^>^</issue^>^</issues^>>"%~dp0app\build\reports\lint-results-debug.xml"',
         'echo task=%*',
         'exit /b 0'
     )
@@ -226,7 +226,7 @@ try {
     Set-Content -LiteralPath (Join-Path $googleSecurityLintRoot "gradlew.bat") -Encoding ascii -Value @(
         '@echo off',
         'mkdir "%~dp0app\build\reports" 2>nul',
-        'echo ^<issues format="6"^>^<issue id="InsecureLegacyExternalStorage" severity="Warning" message="Legacy external storage is enabled"^>^<location file="app/src/main/AndroidManifest.xml" line="12" /^>^</issue^>^</issues^>>"%~dp0app\build\reports\lint-results-debug.xml"',
+        'echo ^<issues format="6" by="lint 9.3.0"^>^<issue id="InsecureLegacyExternalStorage" severity="Warning" message="Legacy external storage is enabled"^>^<location file="app/src/main/AndroidManifest.xml" line="12" /^>^</issue^>^</issues^>>"%~dp0app\build\reports\lint-results-debug.xml"',
         'echo task=%*',
         'exit /b 0'
     )
@@ -440,7 +440,7 @@ try {
     Set-Content -LiteralPath (Join-Path $customModuleRoot "gradlew.bat") -Encoding ascii -Value @(
         '@echo off',
         'mkdir "%~dp0mobile\build\reports" 2>nul',
-        'echo ^<issues format="6" /^>>"%~dp0mobile\build\reports\lint-results-debug.xml"',
+        'echo ^<issues format="6" by="lint 9.3.0" /^>>"%~dp0mobile\build\reports\lint-results-debug.xml"',
         'echo %*>>"%~dp0gradle-args.txt"',
         'exit /b 0'
     )
@@ -497,7 +497,7 @@ try {
         'echo %* | findstr /c:":app:lint" >nul',
         'if %errorlevel%==0 (',
         '  mkdir "%~dp0app\build\reports" 2>nul',
-        '  echo ^<issues format="6"^>^<issue id="PluralsCandidate" severity="Warning" message="Use plurals"^>^<location file="app/src/main/res/values/strings.xml" line="5" /^>^</issue^>^</issues^>>"%~dp0app\build\reports\lint-results-debug.xml"',
+        '  echo ^<issues format="6" by="lint 9.3.0"^>^<issue id="PluralsCandidate" severity="Warning" message="Use plurals"^>^<location file="app/src/main/res/values/strings.xml" line="5" /^>^</issue^>^</issues^>>"%~dp0app\build\reports\lint-results-debug.xml"',
         ')',
         'exit /b 0'
     )
