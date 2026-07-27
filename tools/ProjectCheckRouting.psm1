@@ -18,6 +18,8 @@ $script:AndroidCommandMap = [ordered]@{
     cr = 'compose-rules'
     ga = 'google-android-security'
     sentry = 'sentry'
+    bc = 'build-check'
+    tc = 'test-check'
 }
 
 $script:WindowsCommandMap = [ordered]@{
@@ -67,6 +69,7 @@ function Test-ProjectCheckInstallation {
         @(
             'tools\ProjectCheckRouting.psm1'
             'tools\ProjectCheckCore.psm1'
+            'tools\ProjectCheckManifestEngine.psm1'
             'tools\ProjectCheckSafety.psm1'
             'tools\AndroidProjectChecks.psm1'
             'tools\InvokeProjectCheck.ps1'

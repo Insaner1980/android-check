@@ -6,6 +6,7 @@ param(
     [string]$ProjectCheckCommand,
 
     [string]$Root = (Get-Location).Path,
+    [AllowNull()][AllowEmptyString()][string]$ProjectId,
     [switch]$ResolveOnly,
     [switch]$PlanOnly,
     [Alias("List")]

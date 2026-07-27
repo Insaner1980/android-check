@@ -50,6 +50,7 @@ function New-FakeInstallation {
     if ($Type -eq 'Android') {
         Copy-Item -LiteralPath $modulePath -Destination (Join-Path $tools.FullName 'ProjectCheckRouting.psm1')
         New-Item -ItemType File -Force -Path (Join-Path $tools.FullName 'ProjectCheckCore.psm1') | Out-Null
+        New-Item -ItemType File -Force -Path (Join-Path $tools.FullName 'ProjectCheckManifestEngine.psm1') | Out-Null
         New-Item -ItemType File -Force -Path (Join-Path $tools.FullName 'ProjectCheckSafety.psm1') | Out-Null
         New-Item -ItemType File -Force -Path (Join-Path $tools.FullName 'AndroidProjectChecks.psm1') | Out-Null
         @'
@@ -185,6 +186,8 @@ try {
         cr = 'compose-rules'
         ga = 'google-android-security'
         sentry = 'sentry'
+        bc = 'build-check'
+        tc = 'test-check'
     }
     foreach ($command in $androidCommands.Keys) {
         $mapped = Resolve-ProjectCheckRoute -Root $android -Command $command -AndroidCheckRoot $root -WindowsCheckRoot 'C:\missing'
@@ -248,7 +251,7 @@ try {
     Assert-Equal 'Unknown' $noSolutionRoute.ProjectType 'Windows-projekti hyväksyttiin ilman solutionia.'
     Assert-Equal 2 $noSolutionRoute.ExitCode 'Tuntematon hakemisto ei palauttanut ERROR/2:ta.'
 
-    foreach ($unsupported in @('bc', 'tc', 'rs', 'rst')) {
+    foreach ($unsupported in @('rs', 'rst')) {
         $unsupportedRoute = Resolve-ProjectCheckRoute -Root $android -Command $unsupported -AndroidCheckRoot $root -WindowsCheckRoot 'C:\Dev\Windows-check'
         Assert-Equal 'Android' $unsupportedRoute.ProjectType "Android-juuri katosi komennolla $unsupported."
         Assert-Equal 2 $unsupportedRoute.ExitCode "Tukematon Android-komento $unsupported ei palauttanut ERROR/2:ta."
@@ -316,6 +319,13 @@ try {
     Assert-Equal 'Android' $captureData.Type 'Profiili ei kutsunut Android-entrypointia.'
     Assert-Equal 'lint-check' $captureData.Command 'Profiili välitti väärän Android-komennon.'
     Assert-Equal $profileAndroid $captureData.Root 'Profiili välitti väärän Android-juuren.'
+
+    Remove-Item -LiteralPath $capture -Force
+    $profileResult = Invoke-ProfileRoute -ProjectRoot $profileAndroid -Command 'bc' -AndroidCheckRoot $fakeAndroid -WindowsCheckRoot $fakeWindows -CapturePath $capture
+    Assert-Equal 0 $profileResult.ExitCode "Profiilin Android-bc-reitti epäonnistui: $($profileResult.Output)"
+    $captureData = Get-Content -Raw -LiteralPath $capture | ConvertFrom-Json
+    Assert-Equal 'Android' $captureData.Type 'Profiilin bc ei kutsunut Android-entrypointia.'
+    Assert-Equal 'build-check' $captureData.Command 'Profiili välitti väärän Android bc -backendin.'
 
     Remove-Item -LiteralPath $capture -Force
     $profileWindows = Join-Path $profileFixture 'windows-project'

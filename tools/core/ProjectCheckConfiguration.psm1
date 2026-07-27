@@ -86,7 +86,7 @@ function Assert-NonEmptyString {
 
 function Assert-UniqueStrings {
     param(
-        [Parameter(Mandatory)][object[]]$Values,
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Values,
         [Parameter(Mandatory)][string]$Name,
         [switch]$AllowEmpty
     )
@@ -334,12 +334,229 @@ function Assert-AndroidProject {
     }
 }
 
+function Assert-BooleanProperty {
+    param(
+        [Parameter(Mandatory)]$InputObject,
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][string]$DocumentName
+    )
+
+    $value = Get-ConfigurationProperty -InputObject $InputObject -Name $Name -DocumentName $DocumentName
+    if ($value -isnot [bool]) {
+        Throw-ConfigurationError "$DocumentName '$Name' must be boolean."
+    }
+    return [bool]$value
+}
+
+function Assert-ManifestTaskList {
+    param(
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Tasks,
+        [Parameter(Mandatory)][string]$Owner,
+        [Parameter(Mandatory)][string]$Phase,
+        [string]$RequiredGradlePrefix
+    )
+
+    foreach ($task in $Tasks) {
+        $path = Get-ConfigurationProperty -InputObject $task -Name "path" -DocumentName "$Owner $Phase task"
+        Assert-NonEmptyString -Value $path -Name "$Owner $Phase task path"
+        if ([string]$path -notmatch '^(?::[A-Za-z0-9_.-]+)+$|^[A-Za-z][A-Za-z0-9_.-]*$') {
+            Throw-ConfigurationError "$Owner $Phase task path '$path' is invalid."
+        }
+        if (
+            -not [string]::IsNullOrWhiteSpace($RequiredGradlePrefix) -and
+            -not [string]$path.StartsWith("$RequiredGradlePrefix`:", [StringComparison]::Ordinal)
+        ) {
+            Throw-ConfigurationError "$Owner $Phase task '$path' is outside its Gradle module."
+        }
+        $availability = Get-ConfigurationProperty -InputObject $task -Name "availability" -DocumentName "$Owner $Phase task '$path'"
+        if ([string]$availability -notin @("declared", "derived")) {
+            Throw-ConfigurationError "$Owner $Phase task '$path' has unsupported availability '$availability'."
+        }
+    }
+}
+
+function Assert-ProjectSpecificModule {
+    param(
+        [Parameter(Mandatory)]$Module,
+        [Parameter(Mandatory)][string]$ProjectId,
+        [Parameter(Mandatory)][string[]]$Phases
+    )
+
+    $moduleId = Get-ConfigurationProperty -InputObject $Module -Name "id" -DocumentName "module"
+    Assert-NonEmptyString -Value $moduleId -Name "module id"
+    if ([string]$moduleId -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') {
+        Throw-ConfigurationError "module id '$moduleId' is invalid."
+    }
+    $gradlePath = Get-ConfigurationProperty -InputObject $Module -Name "gradlePath" -DocumentName "module '$moduleId'"
+    if ($gradlePath -isnot [string] -or [string]$gradlePath -notmatch '^(:[A-Za-z0-9_.-]+)+$') {
+        Throw-ConfigurationError "module '$moduleId' has invalid Gradle path."
+    }
+    $moduleType = Get-ConfigurationProperty -InputObject $Module -Name "type" -DocumentName "module '$moduleId'"
+    if ([string]$moduleType -notin @("android-application", "android-library", "kotlin-jvm", "test", "baseline-profile")) {
+        Throw-ConfigurationError "module '$moduleId' has unsupported type '$moduleType'."
+    }
+    foreach ($collectionName in @("variants", "sourceSets")) {
+        $values = @((Get-ConfigurationProperty -InputObject $Module -Name $collectionName -DocumentName "module '$moduleId'"))
+        Assert-UniqueStrings -Values $values -Name "module '$moduleId' $collectionName" -AllowEmpty
+        foreach ($value in $values) {
+            if ([string]$value -notmatch '^[A-Za-z][A-Za-z0-9_-]*$') {
+                Throw-ConfigurationError "module '$moduleId' has invalid $collectionName value '$value'."
+            }
+        }
+    }
+    $tasks = Get-ConfigurationProperty -InputObject $Module -Name "tasks" -DocumentName "module '$moduleId'"
+    foreach ($phase in $Phases) {
+        $phaseTasks = @((Get-ConfigurationProperty -InputObject $tasks -Name $phase -DocumentName "module '$moduleId' tasks"))
+        Assert-ManifestTaskList -Tasks $phaseTasks -Owner "module '$moduleId'" -Phase $phase -RequiredGradlePrefix $gradlePath
+    }
+    $dependencyConfigurations = @((Get-ConfigurationProperty -InputObject $Module -Name "dependencyConfigurations" -DocumentName "module '$moduleId'"))
+    Assert-UniqueStrings -Values $dependencyConfigurations -Name "module '$moduleId' dependency configurations" -AllowEmpty
+    foreach ($configuration in $dependencyConfigurations) {
+        if ([string]$configuration -notmatch '^[A-Za-z][A-Za-z0-9_.-]*$') {
+            Throw-ConfigurationError "module '$moduleId' has invalid dependency configuration '$configuration'."
+        }
+    }
+    $scopes = Get-ConfigurationProperty -InputObject $Module -Name "scopes" -DocumentName "module '$moduleId'"
+    foreach ($tool in @("semgrep", "mobsf", "pmd", "osv", "owasp")) {
+        $scopeValues = @((Get-ConfigurationProperty -InputObject $scopes -Name $tool -DocumentName "module '$moduleId' scopes"))
+        Assert-UniqueStrings -Values $scopeValues -Name "module '$moduleId' scope '$tool'" -AllowEmpty
+        foreach ($scopeValue in $scopeValues) {
+            Assert-ScopeValue -Value $scopeValue -Tool $tool
+        }
+    }
+}
+
+function Assert-ProjectSpecificManifest {
+    param([Parameter(Mandatory)]$Document)
+
+    $phases = @("build", "test", "lint", "ktlint", "detekt", "stability")
+    $projectId = Get-ConfigurationProperty -InputObject $Document -Name "projectId" -DocumentName "android-check.json"
+    Assert-NonEmptyString -Value $projectId -Name "projectId"
+    if ([string]$projectId -notmatch '^[a-z0-9][a-z0-9._-]*$') {
+        Throw-ConfigurationError "projectId '$projectId' is not stable."
+    }
+
+    $modules = @((Get-ConfigurationProperty -InputObject $Document -Name "modules" -DocumentName "project '$projectId'"))
+    if ($modules.Count -eq 0) {
+        Throw-ConfigurationError "project '$projectId' must declare modules."
+    }
+    $moduleIds = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $gradlePaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($module in $modules) {
+        $moduleId = [string](Get-ConfigurationProperty -InputObject $module -Name "id" -DocumentName "module")
+        $gradlePath = [string](Get-ConfigurationProperty -InputObject $module -Name "gradlePath" -DocumentName "module '$moduleId'")
+        if (-not $moduleIds.Add($moduleId) -or -not $gradlePaths.Add($gradlePath)) {
+            Throw-ConfigurationError "project '$projectId' contains a duplicate module id or Gradle path."
+        }
+        Assert-ProjectSpecificModule -Module $module -ProjectId $projectId -Phases $phases
+    }
+
+    $includedBuilds = @((Get-ConfigurationProperty -InputObject $Document -Name "includedBuilds" -DocumentName "project '$projectId'"))
+    $includedBuildPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($includedBuild in $includedBuilds) {
+        $id = Get-ConfigurationProperty -InputObject $includedBuild -Name "id" -DocumentName "included build"
+        Assert-NonEmptyString -Value $id -Name "included build id"
+        $path = Get-ConfigurationProperty -InputObject $includedBuild -Name "path" -DocumentName "included build '$id'"
+        Assert-ScopeValue -Value $path -Tool "included-build"
+        if (-not $includedBuildPaths.Add([string]$path)) {
+            Throw-ConfigurationError "project '$projectId' contains duplicate included build '$path'."
+        }
+        $type = Get-ConfigurationProperty -InputObject $includedBuild -Name "type" -DocumentName "included build '$id'"
+        if ([string]$type -ne "included-build") {
+            Throw-ConfigurationError "included build '$id' has unsupported type '$type'."
+        }
+        $tasks = Get-ConfigurationProperty -InputObject $includedBuild -Name "tasks" -DocumentName "included build '$id'"
+        foreach ($phase in $phases) {
+            $phaseTasks = @((Get-ConfigurationProperty -InputObject $tasks -Name $phase -DocumentName "included build '$id' tasks"))
+            Assert-ManifestTaskList -Tasks $phaseTasks -Owner "included build '$id'" -Phase $phase
+        }
+    }
+
+    $phasePolicies = Get-ConfigurationProperty -InputObject $Document -Name "phases" -DocumentName "project '$projectId'"
+    foreach ($phase in $phases) {
+        $policy = Get-ConfigurationProperty -InputObject $phasePolicies -Name $phase -DocumentName "project '$projectId' phases"
+        $required = Assert-BooleanProperty -InputObject $policy -Name "required" -DocumentName "phase '$phase'"
+        $applicable = Assert-BooleanProperty -InputObject $policy -Name "applicable" -DocumentName "phase '$phase'"
+        if ($required -and -not $applicable) {
+            Throw-ConfigurationError "phase '$phase' cannot be required and not applicable."
+        }
+        $timeoutMinutes = Get-ConfigurationProperty -InputObject $policy -Name "timeoutMinutes" -DocumentName "phase '$phase'"
+        if ($timeoutMinutes -isnot [long] -and $timeoutMinutes -isnot [int]) {
+            Throw-ConfigurationError "phase '$phase' timeoutMinutes must be an integer."
+        }
+        if ([int]$timeoutMinutes -lt 1 -or [int]$timeoutMinutes -gt 240) {
+            Throw-ConfigurationError "phase '$phase' timeoutMinutes is outside 1..240."
+        }
+        $taskCount = 0
+        foreach ($module in $modules) {
+            $taskCount += @($module.tasks.$phase).Count
+        }
+        foreach ($includedBuild in $includedBuilds) {
+            $taskCount += @($includedBuild.tasks.$phase).Count
+        }
+        if ($required -and $taskCount -eq 0) {
+            Throw-ConfigurationError "required phase '$phase' must declare at least one task."
+        }
+        if (-not $applicable -and $taskCount -gt 0) {
+            Throw-ConfigurationError "not-applicable phase '$phase' cannot declare tasks."
+        }
+    }
+
+    $tools = @((Get-ConfigurationProperty -InputObject $Document -Name "tools" -DocumentName "project '$projectId'"))
+    if ($tools.Count -eq 0) {
+        Throw-ConfigurationError "project '$projectId' must declare tools."
+    }
+    $toolIds = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($tool in $tools) {
+        $id = Get-ConfigurationProperty -InputObject $tool -Name "id" -DocumentName "tool"
+        Assert-NonEmptyString -Value $id -Name "tool id"
+        if (-not $toolIds.Add([string]$id)) {
+            Throw-ConfigurationError "project '$projectId' contains duplicate tool '$id'."
+        }
+        [void](Assert-BooleanProperty -InputObject $tool -Name "required" -DocumentName "tool '$id'")
+    }
+
+    $externalServices = @((Get-ConfigurationProperty -InputObject $Document -Name "externalServices" -DocumentName "project '$projectId'"))
+    $serviceIds = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($service in $externalServices) {
+        $id = Get-ConfigurationProperty -InputObject $service -Name "id" -DocumentName "external service"
+        Assert-NonEmptyString -Value $id -Name "external service id"
+        if (-not $serviceIds.Add([string]$id)) {
+            Throw-ConfigurationError "project '$projectId' contains duplicate external service '$id'."
+        }
+        [void](Assert-BooleanProperty -InputObject $service -Name "required" -DocumentName "external service '$id'")
+        $condition = Get-ConfigurationProperty -InputObject $service -Name "condition" -DocumentName "external service '$id'"
+        Assert-NonEmptyString -Value $condition -Name "external service '$id' condition"
+    }
+
+    $reports = Get-ConfigurationProperty -InputObject $Document -Name "reports" -DocumentName "project '$projectId'"
+    if ([string](Get-ConfigurationProperty -InputObject $reports -Name "directory" -DocumentName "reports") -cne "reports") {
+        Throw-ConfigurationError "project '$projectId' report directory must be 'reports'."
+    }
+    $compatibilityFiles = @((Get-ConfigurationProperty -InputObject $reports -Name "compatibilityFiles" -DocumentName "reports"))
+    Assert-UniqueStrings -Values $compatibilityFiles -Name "project '$projectId' compatibility files" -AllowEmpty
+    foreach ($file in $compatibilityFiles) {
+        if ([IO.Path]::GetFileName([string]$file) -cne [string]$file) {
+            Throw-ConfigurationError "project '$projectId' compatibility files must be flat names."
+        }
+    }
+    $exceptions = Get-ConfigurationProperty -InputObject $Document -Name "exceptions" -DocumentName "project '$projectId'"
+    if ([string](Get-ConfigurationProperty -InputObject $exceptions -Name "registry" -DocumentName "exceptions") -cne "config/check-exceptions.json") {
+        Throw-ConfigurationError "project '$projectId' must reference config/check-exceptions.json."
+    }
+}
+
 function Import-AndroidCheckManifest {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$Path)
 
     $document = Read-ProjectCheckJson -Path $Path -DocumentName "android-check.json"
     Assert-SchemaVersion -Document $document -DocumentName "android-check.json"
+    if ($null -ne $document.PSObject.Properties["projectId"]) {
+        Assert-ProjectSpecificManifest -Document $document
+        return $document
+    }
+
     $projects = @((Get-ConfigurationProperty -InputObject $document -Name "projects" -DocumentName "android-check.json"))
     if ($projects.Count -eq 0) {
         Throw-ConfigurationError "android-check.json must declare projects."

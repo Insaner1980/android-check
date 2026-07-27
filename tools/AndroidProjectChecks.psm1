@@ -19,6 +19,8 @@ $script:CommandNames = @{
     "google-android-security" = "google-android-security"
     "security-check"   = "security-check"
     "sentry"           = "sentry"
+    "build-check"      = "build-check"
+    "test-check"       = "test-check"
 }
 
 function Initialize-AndroidCheckEnvironment {
@@ -2819,14 +2821,85 @@ function Write-CheckSummary {
     $global:AndroidProjectCheckLastExitCode = $exitCode
 }
 
+function Write-AndroidManifestPlan {
+    param([Parameter(Mandatory)]$Plan)
+
+    if ([string]$Plan.state -eq "ERROR") {
+        Write-Output "State: ERROR"
+        Write-Output "Reason: $($Plan.reasonCode)"
+        Write-Output "Summary: $($Plan.summary)"
+        return
+    }
+
+    Write-Output "Project: $($Plan.projectId)"
+    Write-Output "Root: $($Plan.projectRoot)"
+    Write-Output "Phase: $($Plan.phase)"
+    Write-Output "Modules: $(@($Plan.modulePaths) -join ', ')"
+    Write-Output "Included builds: $(@($Plan.includedBuilds) -join ', ')"
+    Write-Output "Tasks:"
+    foreach ($task in @($Plan.tasks)) {
+        $projectPrefix = if ([string]$task.gradleProjectPath -eq ".") { "" } else { "-p $($task.gradleProjectPath) " }
+        Write-Output "  $projectPrefix$($task.path) [$($task.availability)]"
+    }
+    $capabilities = @($Plan.capabilityDiscoveryRequired)
+    Write-Output "Capability discovery: $(if ($capabilities.Count -eq 0) { 'not required' } else { $capabilities -join ', ' })"
+    Write-Output "Tools: $(@($Plan.tools) -join ', ')"
+    Write-Output "External connections: $(@($Plan.externalServices) -join ', ')"
+    Write-Output "Reports: $(@($Plan.reportPaths) -join ', ')"
+    Write-Output "Timeout: $($Plan.timeout)"
+}
+
+function Invoke-ManifestBackedAndroidCommand {
+    param(
+        [Parameter(Mandatory)][ValidateSet("build", "test")][string]$Phase,
+        [Parameter(Mandatory)][string]$Root,
+        [string]$ProjectId,
+        [switch]$ResolveOnly,
+        [switch]$PlanOnly,
+        [switch]$ListOnly
+    )
+
+    $executionContext = New-AndroidCheckExecutionContext
+    if ($ResolveOnly) {
+        $project = Resolve-AndroidCheckProject -ProjectRoot $Root -ExpectedProjectId $ProjectId
+        $global:AndroidProjectCheckLastExitCode = [int]$project.exitCode
+        if ([string]$project.state -eq "ERROR") {
+            Write-Output "ERROR/2: CONFIG_INVALID"
+        } else {
+            Write-Output $project.root
+        }
+        return
+    }
+
+    if ($PlanOnly -or $ListOnly) {
+        $plan = Get-AndroidManifestPhasePlan `
+            -ProjectRoot $Root `
+            -Phase $Phase `
+            -ExecutionContext $executionContext `
+            -ExpectedProjectId $ProjectId
+        $global:AndroidProjectCheckLastExitCode = [int]$plan.exitCode
+        Write-AndroidManifestPlan -Plan $plan
+        return
+    }
+
+    $result = Invoke-AndroidManifestPhase `
+        -ProjectRoot $Root `
+        -Phase $Phase `
+        -ExecutionContext $executionContext `
+        -ExpectedProjectId $ProjectId
+    $global:AndroidProjectCheckLastExitCode = [int]$result.exitCode
+    Write-Output $result
+}
+
 function Invoke-AndroidProjectCheck {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)]
-        [ValidateSet("lint-check", "android-check", "dependency-check", "secret-scan", "deep-sec", "mobsf-scan", "osv-scan", "codeql-check", "dependabot-check", "pmd-check", "compose-stability", "compose-rules", "google-android-security", "security-check", "sentry")]
+        [ValidateSet("lint-check", "android-check", "dependency-check", "secret-scan", "deep-sec", "mobsf-scan", "osv-scan", "codeql-check", "dependabot-check", "pmd-check", "compose-stability", "compose-rules", "google-android-security", "security-check", "sentry", "build-check", "test-check")]
         [string]$Command,
 
         [string]$Root = (Get-Location).Path,
+        [AllowNull()][AllowEmptyString()][string]$ProjectId,
         [switch]$ResolveOnly,
         [switch]$PlanOnly,
         [Alias("List")]
@@ -2847,6 +2920,18 @@ function Invoke-AndroidProjectCheck {
 
     Initialize-AndroidCheckEnvironment
     $global:AndroidProjectCheckLastExitCode = 0
+
+    if ($Command -in @("build-check", "test-check")) {
+        Invoke-ManifestBackedAndroidCommand `
+            -Phase $(if ($Command -eq "build-check") { "build" } else { "test" }) `
+            -Root $Root `
+            -ProjectId $ProjectId `
+            -ResolveOnly:$ResolveOnly `
+            -PlanOnly:$PlanOnly `
+            -ListOnly:$ListOnly
+        return
+    }
+
     $context = New-AndroidCheckContext -Root $Root
 
     if ($ResolveOnly) {

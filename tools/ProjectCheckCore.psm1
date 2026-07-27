@@ -13,6 +13,8 @@ foreach ($relativeModulePath in $coreModules) {
     Import-Module (Join-Path $PSScriptRoot $relativeModulePath) -Force -Scope Local -ErrorAction Stop
 }
 
+Import-Module (Join-Path $PSScriptRoot "ProjectCheckManifestEngine.psm1") -Force -Scope Local -ErrorAction Stop
+
 Export-ModuleMember -Function @(
     "Assert-ProjectCheckResult"
     "New-ProjectCheckResult"
@@ -27,4 +29,10 @@ Export-ModuleMember -Function @(
     "Import-ProjectCheckExceptions"
     "Import-ProjectCheckConfiguration"
     "Test-LockedPathToolVersion"
+    "Resolve-AndroidCheckProject"
+    "Get-GradleSettingsModel"
+    "Test-AndroidManifestScope"
+    "New-AndroidCheckExecutionContext"
+    "Get-AndroidManifestPhasePlan"
+    "Invoke-AndroidManifestPhase"
 )
