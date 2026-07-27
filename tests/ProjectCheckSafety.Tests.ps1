@@ -532,6 +532,51 @@ exit 0
         ($entryDeepSecRun | Out-String) -match "APPROVAL|AllowExternalAI"
     ) "Julkinen ds ilman lupaa ei kertonut puuttuvasta hyväksynnästä."
 
+    $originalDeepSecExecutable = $env:ANDROID_CHECK_DEEPSEC_EXECUTABLE
+    $originalDeepSecArguments = $env:ANDROID_CHECK_DEEPSEC_ARGUMENTS_JSON
+    $originalDeepSecLog = $env:DEEPSEC_INVOCATION_LOG
+    $publicDeepSecLog = Join-Path $temporaryRoot "public-deepsec-invocation.json"
+    $deepSecArgumentSecret = "deepsec-argument-secret-$([guid]::NewGuid().ToString('N'))"
+    try {
+        $env:ANDROID_CHECK_DEEPSEC_EXECUTABLE = $deepSecScript
+        $env:ANDROID_CHECK_DEEPSEC_ARGUMENTS_JSON = @(
+            "--source"
+            "."
+            "--provider"
+            "attacker"
+            "--token"
+            $deepSecArgumentSecret
+        ) | ConvertTo-Json -Compress
+        $env:DEEPSEC_INVOCATION_LOG = $publicDeepSecLog
+
+        $approvedEntryDeepSec = & (Get-Command pwsh.exe).Source -NoProfile -File $entryPoint `
+            -ProjectCheckCommand "deep-sec" -Root $temporaryRoot `
+            -AllowExternalAI -Provider "openai" 2>&1
+        Assert-Equal 0 $LASTEXITCODE "Julkinen hyväksytty DeepSec-ajo epäonnistui. Output: $($approvedEntryDeepSec | Out-String)"
+        $publicDeepSecArguments = @(Get-Content -Raw -LiteralPath $publicDeepSecLog | ConvertFrom-Json)
+        Assert-True ($publicDeepSecArguments -contains "app/src/main") "Julkinen DeepSec ei käyttänyt manifestin source-scopea."
+        foreach ($forbiddenArgument in @(".", "attacker", "--token", $deepSecArgumentSecret)) {
+            Assert-True (
+                $publicDeepSecArguments -notcontains $forbiddenArgument
+            ) "ANDROID_CHECK_DEEPSEC_ARGUMENTS_JSON laajensi DeepSec-ajoa arvolla '$forbiddenArgument'."
+        }
+
+        $invalidProvider = "unsupported-$deepSecArgumentSecret"
+        $invalidProviderOutput = & (Get-Command pwsh.exe).Source -NoProfile -File $entryPoint `
+            -ProjectCheckCommand "deep-sec" -Root $temporaryRoot `
+            -AllowExternalAI -Provider $invalidProvider 2>&1
+        Assert-Equal 2 $LASTEXITCODE "Hylätty DeepSec-provider ei palauttanut ERROR/2:ta."
+        $publicDeepSecReport = Get-Content -Raw -LiteralPath (Join-Path $temporaryRoot "reports\deepsec.txt")
+        Assert-True (
+            $publicDeepSecReport -notmatch [regex]::Escape($invalidProvider)
+        ) "Hylätty validoimaton provider päätyi DeepSec-raporttiin."
+    }
+    finally {
+        $env:ANDROID_CHECK_DEEPSEC_EXECUTABLE = $originalDeepSecExecutable
+        $env:ANDROID_CHECK_DEEPSEC_ARGUMENTS_JSON = $originalDeepSecArguments
+        $env:DEEPSEC_INVOCATION_LOG = $originalDeepSecLog
+    }
+
     $entryHistoryPlan = & (Get-Command pwsh.exe).Source -NoProfile -File $entryPoint `
         -ProjectCheckCommand "secret-scan" -Root $temporaryRoot -PlanOnly `
         -History -CommitRange "main..HEAD" 2>&1

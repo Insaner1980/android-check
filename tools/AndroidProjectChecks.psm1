@@ -1908,16 +1908,21 @@ function Invoke-DeepSecCommand {
         [AllowNull()][AllowEmptyString()][string]$Provider
     )
 
-    $executable = if (-not [string]::IsNullOrWhiteSpace($env:ANDROID_CHECK_DEEPSEC_EXECUTABLE)) {
+    $hasExecutableOverride = -not [string]::IsNullOrWhiteSpace($env:ANDROID_CHECK_DEEPSEC_EXECUTABLE)
+    $executable = if ($hasExecutableOverride) {
         $env:ANDROID_CHECK_DEEPSEC_EXECUTABLE
     } else {
         $pnpm = Get-Command pnpm -ErrorAction SilentlyContinue
         if ($null -eq $pnpm) { "pnpm" } else { $pnpm.Source }
     }
-    $arguments = if (-not [string]::IsNullOrWhiteSpace($env:ANDROID_CHECK_DEEPSEC_ARGUMENTS_JSON)) {
-        @($env:ANDROID_CHECK_DEEPSEC_ARGUMENTS_JSON | ConvertFrom-Json)
+    $arguments = if ($hasExecutableOverride) {
+        @()
     } else {
         @("--dir", (Join-Path $Context.Root ".deepsec"), "deepsec:scan", "--")
+    }
+    if ([IO.Path]::GetExtension($executable) -eq ".ps1") {
+        $arguments = @("-NoProfile", "-File", $executable) + $arguments
+        $executable = Join-Path $PSHOME "pwsh.exe"
     }
     $runId = "deepsec-$([guid]::NewGuid().ToString('N'))"
     $stagingRoot = Join-Path $Context.ReportsDir ".staging\$runId"
@@ -1938,7 +1943,7 @@ function Invoke-DeepSecCommand {
         "State: $($result.state)"
         "Reason: $($result.reasonCode)"
         "Summary: $($result.summary)"
-        "Provider: $(if ([string]::IsNullOrWhiteSpace($Provider)) { '<required>' } else { $Provider })"
+        "Provider: $(Get-SafeDeepSecProviderLabel -Provider $Provider)"
         "Cost warning: External AI usage may incur provider cost."
     )
     Set-Content -LiteralPath $reportPath -Encoding utf8 -Value $lines

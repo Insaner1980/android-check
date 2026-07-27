@@ -391,6 +391,20 @@ function Invoke-SafeTruffleHogScan {
 
 $script:SupportedDeepSecProviders = @("anthropic", "google", "openai")
 
+function Get-SafeDeepSecProviderLabel {
+    param([AllowNull()][AllowEmptyString()][string]$Provider)
+
+    if ([string]::IsNullOrWhiteSpace($Provider)) {
+        return "<required>"
+    }
+
+    $normalizedProvider = $Provider.ToLowerInvariant()
+    if ($normalizedProvider -notin $script:SupportedDeepSecProviders) {
+        return "<rejected>"
+    }
+    return $normalizedProvider
+}
+
 function Resolve-DeepSecPolicy {
     param(
         [Parameter(Mandatory)]$Manifest,
@@ -414,12 +428,7 @@ function Resolve-DeepSecPolicy {
         }
     }
 
-    $normalizedProvider = if ([string]::IsNullOrWhiteSpace($Provider)) {
-        "<required>"
-    }
-    else {
-        $Provider.ToLowerInvariant()
-    }
+    $normalizedProvider = Get-SafeDeepSecProviderLabel -Provider $Provider
     return [pscustomobject][ordered]@{
         allowExternalAI = [bool]$AllowExternalAI
         provider = $normalizedProvider
@@ -655,4 +664,5 @@ Export-ModuleMember -Function @(
     "Get-SafeSecretScanExcludePatterns"
     "Test-SecretFindingAllowed"
     "Get-SecretScanPlan"
+    "Get-SafeDeepSecProviderLabel"
 )
