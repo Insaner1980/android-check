@@ -115,10 +115,18 @@ function Invoke-ControlledProcess {
     $timedOut = $false
     $cancelled = $false
     $terminationVerified = $false
+    $started = $false
 
     try {
-        if (-not $process.Start()) {
-            throw "The external process did not start."
+        try {
+            $started = $process.Start()
+            if (-not $started) {
+                throw "The external process did not start."
+            }
+        }
+        catch {
+            $safeStartError = Protect-ProcessText -Text $_.Exception.Message -Secrets $Secrets
+            throw "PROCESS_START_FAILED: '$safeExecutable': $safeStartError"
         }
         $stdoutTask = $process.StandardOutput.ReadToEndAsync()
         $stderrTask = $process.StandardError.ReadToEndAsync()
@@ -177,7 +185,7 @@ function Invoke-ControlledProcess {
     }
     finally {
         $stopwatch.Stop()
-        if ($process.Id -ne 0 -and -not $process.HasExited) {
+        if ($started -and -not $process.HasExited) {
             Stop-ProcessTree -Process $process
         }
         $process.Dispose()

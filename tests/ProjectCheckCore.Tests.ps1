@@ -302,6 +302,13 @@ exit 9
     Assert-True $secretResult.stdout.Contains("<REDACTED>", [System.StringComparison]::Ordinal) "stdout-salaisuutta ei peitetty."
     Assert-True $secretResult.stderr.Contains("<REDACTED>", [System.StringComparison]::Ordinal) "stderr-salaisuutta ei peitetty."
     Assert-True $secretResult.errorSummary.Contains("<REDACTED>", [System.StringComparison]::Ordinal) "Virheyhteenvedon salaisuutta ei peitetty."
+
+    # Rikkoontuminen: käynnistysvirhe peittyy käynnistymättömän prosessin ID-lukuun.
+    $missingExecutable = Join-Path $processTestRoot "missing-$([guid]::NewGuid().ToString('N')).exe"
+    Assert-Throws `
+        -Script { Invoke-ControlledProcess -FilePath $missingExecutable -Timeout (New-TimeSpan -Seconds 2) } `
+        -Pattern "PROCESS_START_FAILED" `
+        -Message "Puuttuvan executablen käynnistysvirhe peittyi."
 }
 finally {
     Remove-TestDirectory -Path $processTestRoot
