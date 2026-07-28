@@ -363,13 +363,14 @@ $profile = Get-Content -Raw -LiteralPath $profilePath
 foreach ($functionName in @("lc", "sc", "ac", "dc", "ss", "ds", "ms", "os", "ql", "db", "pc", "cs", "cr", "ga", "sentry", "lint-check", "security-check", "android-check", "dependency-check", "secret-scan", "deep-sec", "mobsf-scan", "osv-scan", "codeql-check", "dependabot-check", "pmd-check", "compose-stability", "compose-rules", "google-android-security", "sentry-check")) {
     Assert-True ($profile -match "function\s+$([regex]::Escape($functionName))\b") "PowerShell-profiilista puuttuu funktio $functionName."
 }
-Assert-True ($profile -match 'Resolve-ProjectCheckScript "lc"') "lint-check/lc ei ohjaa kaksikirjaimiseen lc.ps1-skriptiin."
-Assert-True ($profile -match 'Resolve-ProjectCheckScript "sc"') "security-check/sc ei ohjaa kaksikirjaimiseen sc.ps1-skriptiin."
-Assert-True ($profile -match 'Resolve-ProjectCheckScript "pc"') "pmd-check/pc ei ohjaa pc.ps1-skriptiin."
-Assert-True ($profile -match 'Resolve-ProjectCheckScript "cs"') "compose-stability/cs ei ohjaa cs.ps1-skriptiin."
-Assert-True ($profile -match 'Resolve-ProjectCheckScript "cr"') "compose-rules/cr ei ohjaa cr.ps1-skriptiin."
-Assert-True ($profile -match 'Resolve-ProjectCheckScript "ga"') "google-android-security/ga ei ohjaa ga.ps1-skriptiin."
-Assert-True ($profile -match 'Resolve-ProjectCheckScript "sentry"') "sentry-check/sentry ei ohjaa sentry.ps1-skriptiin."
+Assert-True ($profile -match 'Import-ProjectCheckRouting') "PowerShell-profiili ei lataa keskitettyä projektireititystä."
+Assert-True ($profile -match "Invoke-ProjectCheckCommand -Command 'lc'") "lint-check/lc ei käytä keskitettyä reititystä."
+Assert-True ($profile -match "Invoke-ProjectCheckCommand -Command 'sc'") "security-check/sc ei käytä keskitettyä reititystä."
+Assert-True ($profile -match "Invoke-ProjectCheckCommand -Command 'pc'") "pmd-check/pc ei käytä keskitettyä reititystä."
+Assert-True ($profile -match "Invoke-ProjectCheckCommand -Command 'cs'") "compose-stability/cs ei käytä keskitettyä reititystä."
+Assert-True ($profile -match "Invoke-ProjectCheckCommand -Command 'cr'") "compose-rules/cr ei käytä keskitettyä reititystä."
+Assert-True ($profile -match "Invoke-ProjectCheckCommand -Command 'ga'") "google-android-security/ga ei käytä keskitettyä reititystä."
+Assert-True ($profile -match "Invoke-ProjectCheckCommand -Command 'sentry'") "sentry-check/sentry ei käytä keskitettyä reititystä."
 Assert-True ($profile -match "Alias:ac") "PowerShell-profiili ei poista vanhaa ac-aliasta."
 
 $regressionFailures = [System.Collections.Generic.List[string]]::new()
