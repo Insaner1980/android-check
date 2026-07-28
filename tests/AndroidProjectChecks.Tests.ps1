@@ -264,6 +264,11 @@ foreach ($root in $projectRoots) {
     }
 
     $plan = Invoke-AndroidProjectCheck -Command "security-check" -Root $root -PlanOnly -Full 6>&1 | Out-String
+    if ((Split-Path -Leaf $root) -eq "FrameFix") {
+        Assert-True ($plan -match "CONFIG_INVALID") "FrameFixin likaisen suppression-muutoksen pitaa estaa tarkistus fail-closed-tilaan."
+        Assert-Equal 2 $global:AndroidProjectCheckLastExitCode "FrameFixin estetty poikkeusrekisteri ei palauta ERROR/2-tilaa."
+        continue
+    }
     Assert-True ($plan -match "dependency-check") "$root security-check -Full ei sisalla dependency-checkia."
     Assert-True ($plan -match "secret-scan") "$root security-check -Full ei sisalla secret-scania."
     Assert-True ($plan -match "android-check") "$root security-check -Full ei sisalla android-checkia."
@@ -455,8 +460,10 @@ Assert-Regression ($codeQlStart -ge 0 -and $dependabotStart -gt $codeQlStart) "I
 if ($codeQlStart -ge 0 -and $dependabotStart -gt $codeQlStart) {
     $codeQlSource = $moduleSource.Substring($codeQlStart, $dependabotStart - $codeQlStart)
     Assert-Regression ($codeQlSource -match "codeql[.]yaml") "CodeQL-tarkistuksen pitaa tunnistaa myos codeql.yaml-workflow."
-    Assert-Regression ($codeQlSource.Contains('"--commit"')) "CodeQL-tarkistus pitaa rajata nykyiseen commit-SHA:han."
-    Assert-Regression ($codeQlSource -match "headSha") "CodeQL-tuloksen SHA pitaa tarkistaa."
+    Assert-Regression ($codeQlSource.Contains('"--branch"')) "CodeQL-oletustarkistus pitaa rajata GitHubin oletushaaraan."
+    Assert-Regression ($codeQlSource.Contains('"--commit"')) "CodeQL-tarkistuksen -CurrentCommit-tilan pitaa rajata nykyiseen commit-SHA:han."
+    Assert-Regression ($codeQlSource -match "defaultBranchRef") "CodeQL-tarkistuksen pitaa ratkaista GitHubin oletushaara."
+    Assert-Regression ($codeQlSource -match "expectedSha") "CodeQL-tuloksen SHA pitaa tarkistaa valittua commitia vasten."
     Assert-Regression ($codeQlSource -match "status.+porcelain") "CodeQL-tarkistuksen pitaa tunnistaa likainen paikallinen tyopuu."
 }
 if ($dependabotStart -ge 0) {

@@ -17,7 +17,7 @@ Rakennetaan aktiivisille Android-projekteille sama komentomalli: `lc` hoitaa nor
 | `ds` | `deep-sec` | Pelkkä DeepSec: `scan`, `report:custom`, `report`, `revalidate`. |
 | `ms` | `mobsf-scan` | Pelkkä MobSF/mobsfscan Android static scan. |
 | `os` | `osv-scan` | Pelkkä OSV-Scanner; projektin paikalliset `.worktrees`, `.deepsec` ja `caches` rajataan pois. |
-| `ql` | `codeql-check` | GitHub CodeQL -workflow/status GitHub CLI:n kautta; paikallinen CodeQL vain jos CLI asennetaan myöhemmin. |
+| `ql` | `codeql-check` | GitHub CodeQL -workflow/status GitHub CLI:n kautta. Oletus tarkistaa GitHubin oletushaaran uusimman commitin; `-CurrentCommit` tarkistaa paikallisen HEAD-commitin ja hylkää likaisen työpuun. |
 | `db` | `dependabot-check` | Tarkistaa/lisää Dependabot-konfiguraation ja näyttää Dependabot-alertit GitHub CLI:llä. |
 | `pc` | `pmd-check` | PMD CPD duplicate scan Kotlin/Java-lähteille, raportti `reports/pmd-cpd.txt`. |
 | `cs` | `compose-stability` | Skydoves Compose Stability Analyzer `:app:stabilityCheck`, raportti `reports/compose-stability.txt`, kun Gradle-plugin on projektissa käytössä. |
@@ -32,6 +32,7 @@ Rakennetaan aktiivisille Android-projekteille sama komentomalli: `lc` hoitaa nor
 - Päivitä PowerShell-profiiliin funktiot `ac`, `dc`, `ss`, `ds`, `ms`, `os`, `ql`, `db`, `pc`, `cs`, `cr`, `ga` sekä pitkät nimet. Profiili poistaa `Alias:ac`-aliaksen ennen `ac`-funktion luontia.
 - Tee `lc`:stä aidosti projektikohtainen lisäämällä jokaiselle aktiiviselle projektille oma `tools/lc.ps1`, jotta komento ei enää putoa fallbackiin.
 - Lukitse ulkoiset tyokalut tiedostoon `config/tools.lock.json`. Tavallinen tarkistusajo ei lataa tai asenna tyokaluja, vaan puuttuva tai vaaranversion tyokalu tuottaa teknisen virheen. Erillinen `tools/Install-AndroidCheckTools.ps1` näyttää oletuksena vain asennussuunnitelman.
+- Validoi jokaisen projektin `config/check-exceptions.json` ennen tarkistusta. Poikkeuksella on oltava yksilöllinen tunniste, tarkka rajaus, perustelu, omistaja, seurantatunniste ja voimassa oleva päättymispäivä; estetty tai liian laaja poikkeus pysäyttää ajon tilaan `ERROR/2`.
 - Päivitä `AGENTS.md` ja `memory/MEMORY.md` jokaisessa projektissa, koska tarkistusvastuut ja kehitystyön komentovirta muuttuvat.
 
 **Projektikohtaiset erot**

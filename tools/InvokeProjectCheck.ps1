@@ -14,6 +14,7 @@ param(
     [switch]$WithoutDeps,
     [switch]$InitVerification,
     [switch]$EnsureConfig,
+    [switch]$CurrentCommit,
     [switch]$Scan,
     [switch]$Report,
     [switch]$ReportCustom,

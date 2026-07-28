@@ -248,6 +248,80 @@ function Get-ManifestModule {
     }
 }
 
+function Assert-CheckExceptionsConfig {
+    param(
+        [Parameter(Mandatory)][string]$Root,
+        [Parameter(Mandatory)][string]$RelativePath
+    )
+
+    if ([string]::IsNullOrWhiteSpace($RelativePath)) {
+        throw "CONFIG_INVALID: exceptionsFile is required."
+    }
+    $registryPath = Join-Path $Root $RelativePath
+    if (-not (Test-Path -LiteralPath $registryPath -PathType Leaf)) {
+        throw "CONFIG_INVALID: exception registry '$RelativePath' is missing."
+    }
+    try {
+        $registry = Get-Content -Raw -LiteralPath $registryPath -Encoding utf8 | ConvertFrom-Json -ErrorAction Stop
+    }
+    catch {
+        throw "CONFIG_INVALID: exception registry '$RelativePath' is not valid JSON: $($_.Exception.Message)"
+    }
+    if ([int]$registry.schemaVersion -ne 1) {
+        throw "CONFIG_INVALID: unsupported exception registry schemaVersion '$($registry.schemaVersion)'."
+    }
+
+    $ids = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($exception in @($registry.exceptions)) {
+        foreach ($requiredProperty in @("id", "tool", "rule", "scope", "reason", "owner", "added", "expires", "tracking", "sourcePath", "selector")) {
+            $property = $exception.PSObject.Properties[$requiredProperty]
+            if ($null -eq $property -or [string]::IsNullOrWhiteSpace([string]$property.Value)) {
+                throw "CONFIG_INVALID: exception '$($exception.id)' is missing '$requiredProperty'."
+            }
+        }
+        if (-not $ids.Add([string]$exception.id)) {
+            throw "CONFIG_INVALID: duplicate exception id '$($exception.id)'."
+        }
+        if ([string]$exception.status -eq "blocked") {
+            throw "CONFIG_INVALID: exception '$($exception.id)' is blocked pending an explicit project decision."
+        }
+
+        $added = [datetime]::MinValue
+        $expires = [datetime]::MinValue
+        if (-not [datetime]::TryParseExact([string]$exception.added, "yyyy-MM-dd", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$added)) {
+            throw "CONFIG_INVALID: exception '$($exception.id)' has invalid added date."
+        }
+        if (-not [datetime]::TryParseExact([string]$exception.expires, "yyyy-MM-dd", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$expires)) {
+            throw "CONFIG_INVALID: exception '$($exception.id)' has invalid expiry date."
+        }
+        if ($expires.Date -lt (Get-Date).Date) {
+            throw "CONFIG_INVALID: exception '$($exception.id)' expired on $($exception.expires)."
+        }
+
+        $scope = [string]$exception.scope
+        if ($scope -in @("*", "**", ".*", ".+") -or $scope.EndsWith("/") -or $scope.EndsWith("\")) {
+            throw "CONFIG_INVALID: exception '$($exception.id)' has an overly broad scope '$scope'."
+        }
+
+        $sourcePath = Join-Path $Root ([string]$exception.sourcePath)
+        if (-not (Test-Path -LiteralPath $sourcePath -PathType Leaf)) {
+            throw "CONFIG_INVALID: exception '$($exception.id)' source '$($exception.sourcePath)' is missing."
+        }
+        $sourceText = Get-Content -Raw -LiteralPath $sourcePath -Encoding utf8
+        if (-not $sourceText.Contains([string]$exception.selector)) {
+            throw "CONFIG_INVALID: exception '$($exception.id)' selector is stale in '$($exception.sourcePath)'."
+        }
+        if ([string]$exception.selector -match '@\.\*') {
+            throw "CONFIG_INVALID: exception '$($exception.id)' selects an unbounded package version."
+        }
+    }
+
+    return [pscustomobject]@{
+        Path = $registryPath
+        Count = @($registry.exceptions).Count
+    }
+}
+
 function Get-AndroidProjectConfig {
     param([Parameter(Mandatory)][string]$Root)
 
@@ -271,6 +345,7 @@ function Get-AndroidProjectConfig {
     if ([string]::IsNullOrWhiteSpace([string]$manifest.projectId)) {
         throw "CONFIG_INVALID: projectId is required."
     }
+    $exceptions = Assert-CheckExceptionsConfig -Root $Root -RelativePath ([string]$manifest.exceptionsFile)
 
     $settingsModules = @(Get-SettingsModulePaths -Root $Root)
     $manifestModules = @($manifest.modules | ForEach-Object { [string]$_.path } | Sort-Object -Unique)
@@ -295,6 +370,8 @@ function Get-AndroidProjectConfig {
     return [pscustomobject]@{
         Name = [string]$manifest.projectId
         ManifestPath = $manifestPath
+        ExceptionRegistryPath = $exceptions.Path
+        ExceptionCount = $exceptions.Count
         SemgrepConfig = [string]$checks.semgrepConfig
         DeepSecProjectId = [string]$manifest.projectId
         Modules = $modules
@@ -2366,7 +2443,10 @@ function Invoke-SentryCommand {
 }
 
 function Invoke-CodeQlCheckCommand {
-    param([Parameter(Mandatory)]$Context)
+    param(
+        [Parameter(Mandatory)]$Context,
+        [switch]$CurrentCommit
+    )
 
     $reportPath = Join-Path $Context.ReportsDir "codeql.txt"
     $workflowPath = @(
@@ -2388,41 +2468,78 @@ function Invoke-CodeQlCheckCommand {
         return New-SkipResult -Context $Context -Name "codeql-check" -ReportName "codeql.txt" -Reason $_.Exception.Message -InstallCommand "tools\Install-AndroidCheckTools.ps1 -PlanOnly"
     }
 
-    $git = Get-Command git -ErrorAction SilentlyContinue
-    if ($null -eq $git) {
-        return New-SkipResult -Context $Context -Name "codeql-check" -ReportName "codeql.txt" -Reason "git ei ole PATHissa." -InstallCommand "winget install Git.Git"
-    }
+    Ensure-ReportsDir -Context $Context
+    $expectedSha = $null
+    $branchName = $null
+    $workingTreeDirty = $false
+    $scopeDescription = $null
 
     Push-Location -LiteralPath $Context.Root
     try {
-        $headShaOutput = & $git.Source "rev-parse" "HEAD" 2>&1
-        $gitCode = if ($null -ne $global:LASTEXITCODE) { [int]$global:LASTEXITCODE } else { 0 }
-        $headSha = ($headShaOutput | Out-String).Trim()
-        if ($gitCode -ne 0 -or [string]::IsNullOrWhiteSpace($headSha)) {
-            throw "Nykyista Git commit-SHA:ta ei voitu ratkaista: $headSha"
-        }
+        if ($CurrentCommit) {
+            $git = Get-Command git -ErrorAction SilentlyContinue
+            if ($null -eq $git) {
+                throw "git ei ole PATHissa."
+            }
 
-        $workingTreeStatus = @(& $git.Source "status" "--porcelain" 2>&1)
-        $gitCode = if ($null -ne $global:LASTEXITCODE) { [int]$global:LASTEXITCODE } else { 0 }
-        if ($gitCode -ne 0) {
-            throw "Git-tyopuun tilaa ei voitu lukea."
+            $headShaOutput = & $git.Source "rev-parse" "HEAD" 2>&1
+            $gitCode = if ($null -ne $global:LASTEXITCODE) { [int]$global:LASTEXITCODE } else { 0 }
+            $expectedSha = ($headShaOutput | Out-String).Trim()
+            if ($gitCode -ne 0 -or [string]::IsNullOrWhiteSpace($expectedSha)) {
+                throw "Nykyista Git commit-SHA:ta ei voitu ratkaista: $expectedSha"
+            }
+
+            $workingTreeStatus = @(& $git.Source "status" "--porcelain" 2>&1)
+            $gitCode = if ($null -ne $global:LASTEXITCODE) { [int]$global:LASTEXITCODE } else { 0 }
+            if ($gitCode -ne 0) {
+                throw "Git-tyopuun tilaa ei voitu lukea."
+            }
+            $workingTreeDirty = $workingTreeStatus.Count -gt 0
+            $scopeDescription = "nykyinen paikallinen commit $expectedSha"
         }
-        $workingTreeDirty = $workingTreeStatus.Count -gt 0
+        else {
+            $repoJsonOutput = & $gh.Source "repo" "view" "--json" "nameWithOwner,defaultBranchRef" 2>&1
+            $ghCode = if ($null -ne $global:LASTEXITCODE) { [int]$global:LASTEXITCODE } else { 0 }
+            $repoJson = ($repoJsonOutput | Out-String).Trim()
+            if ($ghCode -ne 0 -or [string]::IsNullOrWhiteSpace($repoJson)) {
+                throw "GitHub-repositorion oletushaaraa ei voitu ratkaista: $repoJson"
+            }
+            $repo = $repoJson | ConvertFrom-Json
+            $branchName = [string]$repo.defaultBranchRef.name
+            $nameWithOwner = [string]$repo.nameWithOwner
+            if ([string]::IsNullOrWhiteSpace($branchName) -or [string]::IsNullOrWhiteSpace($nameWithOwner)) {
+                throw "GitHub-repositorion nimi tai oletushaara puuttuu vastauksesta."
+            }
+
+            $commitOutput = & $gh.Source "api" "repos/$nameWithOwner/commits/$branchName" "--jq" ".sha" 2>&1
+            $ghCode = if ($null -ne $global:LASTEXITCODE) { [int]$global:LASTEXITCODE } else { 0 }
+            $expectedSha = ($commitOutput | Out-String).Trim()
+            if ($ghCode -ne 0 -or [string]::IsNullOrWhiteSpace($expectedSha)) {
+                throw "Oletushaaran uusinta commit-SHA:ta ei voitu ratkaista: $expectedSha"
+            }
+            $scopeDescription = "GitHubin oletushaara $branchName commitissa $expectedSha"
+        }
     }
     catch {
-        Ensure-ReportsDir -Context $Context
-        Write-ReportHeader -Path $reportPath -Title "codeql-check" -Context $Context -CommandText "git rev-parse HEAD"
-        Add-Content -LiteralPath $reportPath -Encoding utf8 -Value "FAILED: $($_.Exception.Message)"
-        return New-CheckResult -Name "codeql-check" -Report $reportPath -ExitCode 1
+        Write-ReportHeader -Path $reportPath -Title "codeql-check" -Context $Context -CommandText "gh repo view / git rev-parse"
+        Add-Content -LiteralPath $reportPath -Encoding utf8 -Value "ERROR: $($_.Exception.Message)"
+        return New-CheckResult -Name "codeql-check" -Report $reportPath -ExitCode 2 -State "ERROR" -ReasonCode "REMOTE_STATE_UNAVAILABLE"
     }
     finally {
         Pop-Location
     }
 
-    Ensure-ReportsDir -Context $Context
     $fields = "status,conclusion,displayTitle,workflowName,headBranch,headSha,event,databaseId,createdAt,url"
-    $args = @("run", "list", "--workflow", $workflowName, "--commit", $headSha, "--limit", "1", "--json", $fields)
+    $args = @("run", "list", "--workflow", $workflowName)
+    if ($CurrentCommit) {
+        $args += @("--commit", $expectedSha)
+    }
+    else {
+        $args += @("--branch", $branchName)
+    }
+    $args += @("--limit", "1", "--json", $fields)
     Write-ReportHeader -Path $reportPath -Title "codeql-check" -Context $Context -CommandText (Join-CommandText -Executable $gh.Source -Arguments $args)
+    Add-Content -LiteralPath $reportPath -Encoding utf8 -Value "Scope: $scopeDescription"
 
     Push-Location -LiteralPath $Context.Root
     try {
@@ -2443,7 +2560,7 @@ function Invoke-CodeQlCheckCommand {
             Add-Content -LiteralPath $reportPath -Encoding utf8 -Value $outputText
             Write-Host $outputText
         }
-        return New-CheckResult -Name "codeql-check" -Report $reportPath -ExitCode $code
+        return New-CheckResult -Name "codeql-check" -Report $reportPath -ExitCode 2 -State "ERROR" -ReasonCode "REMOTE_STATE_UNAVAILABLE"
     }
 
     try {
@@ -2459,16 +2576,15 @@ function Invoke-CodeQlCheckCommand {
             $outputText
         )
         Write-Host "codeql-check: FAILED - gh run list JSON -tulkinta epaonnistui."
-        return New-CheckResult -Name "codeql-check" -Report $reportPath -ExitCode 1
+        return New-CheckResult -Name "codeql-check" -Report $reportPath -ExitCode 2 -State "ERROR" -ReasonCode "REPORT_PARSE_ERROR"
     }
 
     if ($runs.Count -eq 0) {
         Add-Content -LiteralPath $reportPath -Encoding utf8 -Value "FAILED: CodeQL-workflowlle ei loytynyt GitHub Actions -ajoja."
         Write-Host "codeql-check: FAILED - CodeQL-workflowlle ei loytynyt ajoja."
-        return New-CheckResult -Name "codeql-check" -Report $reportPath -ExitCode 1
+        return New-CheckResult -Name "codeql-check" -Report $reportPath -ExitCode 2 -State "ERROR" -ReasonCode "NO_REMOTE_RUN"
     }
 
-    $exitCode = 0
     foreach ($run in $runs) {
         $conclusion = if ([string]::IsNullOrWhiteSpace($run.conclusion)) { "-" } else { $run.conclusion }
         $line = "{0}`t{1}`t{2}`t{3}`t{4}`t{5}`t{6}`t{7}" -f $run.status, $conclusion, $run.displayTitle, $run.workflowName, $run.headBranch, $run.event, $run.databaseId, $run.createdAt
@@ -2477,24 +2593,24 @@ function Invoke-CodeQlCheckCommand {
     }
 
     $latest = $runs[0]
-    if ($latest.headSha -ne $headSha) {
-        Add-Content -LiteralPath $reportPath -Encoding utf8 -Value "FAILED: CodeQL-ajon SHA ei vastaa paikallista HEAD-committia: $($latest.headSha) != $headSha"
-        $exitCode = 1
+    if ($latest.headSha -ne $expectedSha) {
+        Add-Content -LiteralPath $reportPath -Encoding utf8 -Value "ERROR: CodeQL-ajon SHA ei vastaa tarkistettua commit-SHA:ta: $($latest.headSha) != $expectedSha"
+        return New-CheckResult -Name "codeql-check" -Report $reportPath -ExitCode 2 -State "ERROR" -ReasonCode "STALE_REMOTE_RUN"
     } elseif ($latest.status -ne "completed") {
-        Add-Content -LiteralPath $reportPath -Encoding utf8 -Value "FAILED: uusin CodeQL-ajo ei ole valmis: $($latest.status)"
-        $exitCode = 1
+        Add-Content -LiteralPath $reportPath -Encoding utf8 -Value "ERROR: uusin CodeQL-ajo ei ole valmis: $($latest.status)"
+        return New-CheckResult -Name "codeql-check" -Report $reportPath -ExitCode 2 -State "ERROR" -ReasonCode "REMOTE_RUN_INCOMPLETE"
     } elseif ($latest.conclusion -ne "success") {
-        Add-Content -LiteralPath $reportPath -Encoding utf8 -Value "FAILED: uusin CodeQL-ajo paattyi tilaan $($latest.conclusion): $($latest.url)"
-        $exitCode = 1
+        Add-Content -LiteralPath $reportPath -Encoding utf8 -Value "ERROR: uusin CodeQL-ajo paattyi tilaan $($latest.conclusion): $($latest.url)"
+        return New-CheckResult -Name "codeql-check" -Report $reportPath -ExitCode 2 -State "ERROR" -ReasonCode "REMOTE_RUN_FAILED"
     } else {
         Add-Content -LiteralPath $reportPath -Encoding utf8 -Value "OK: uusin CodeQL-ajo onnistui: $($latest.url)"
     }
-    if ($workingTreeDirty) {
-        Add-Content -LiteralPath $reportPath -Encoding utf8 -Value "FAILED: paikallinen tyopuu sisaltaa commitoimattomia muutoksia, joita CodeQL-ajo ei ole analysoinut."
-        $exitCode = 1
+    if ($CurrentCommit -and $workingTreeDirty) {
+        Add-Content -LiteralPath $reportPath -Encoding utf8 -Value "ERROR: paikallinen tyopuu sisaltaa commitoimattomia muutoksia, joita CodeQL-ajo ei ole analysoinut."
+        return New-CheckResult -Name "codeql-check" -Report $reportPath -ExitCode 2 -State "ERROR" -ReasonCode "DIRTY_WORKTREE_NOT_ANALYZED"
     }
 
-    return New-CheckResult -Name "codeql-check" -Report $reportPath -ExitCode $exitCode
+    return New-CheckResult -Name "codeql-check" -Report $reportPath -ExitCode 0 -State "CLEAN"
 }
 
 function Invoke-DependabotCheckCommand {
@@ -2631,6 +2747,7 @@ function Get-CheckPlan {
         [switch]$WithoutDeps,
         [switch]$InitVerification,
         [switch]$EnsureConfig,
+        [switch]$CurrentCommit,
         [switch]$AllowExternalAI,
         [string]$Provider
     )
@@ -2671,7 +2788,8 @@ function Get-CheckPlan {
             return @("osv-scan", "  - osv-scanner scan source --recursive --experimental-exclude .worktrees --experimental-exclude .deepsec --experimental-exclude caches: reports/osv.txt", "  - uses gradle/osv-scanner.toml when present")
         }
         "codeql-check" {
-            return @("codeql-check", "  - gh run list --workflow codeql.yml: reports/codeql.txt")
+            $scope = if ($CurrentCommit) { "current local commit (dirty worktree fails closed)" } else { "latest commit on GitHub default branch" }
+            return @("codeql-check", "  - scope: $scope", "  - gh run list --workflow codeql.yml/codeql.yaml: reports/codeql.txt")
         }
         "dependabot-check" {
             $mode = if ($EnsureConfig) { "check and create config when missing" } else { "check config only" }
@@ -2761,6 +2879,7 @@ function Invoke-AndroidProjectCheck {
         [switch]$WithoutDeps,
         [switch]$InitVerification,
         [switch]$EnsureConfig,
+        [switch]$CurrentCommit,
         [switch]$Scan,
         [switch]$Report,
         [switch]$ReportCustom,
@@ -2771,15 +2890,31 @@ function Invoke-AndroidProjectCheck {
 
     Initialize-AndroidCheckEnvironment
     $global:AndroidProjectCheckLastExitCode = 0
-    $context = New-AndroidCheckContext -Root $Root
 
     if ($ResolveOnly) {
-        Write-Output $context.Root
+        try {
+            Write-Output (Resolve-AndroidProjectRoot -Start $Root)
+        }
+        catch {
+            $global:AndroidProjectCheckLastState = "ERROR"
+            $global:AndroidProjectCheckLastExitCode = 2
+            Write-Output "ERROR/2 CONFIG_INVALID: $($_.Exception.Message)"
+        }
+        return
+    }
+
+    try {
+        $context = New-AndroidCheckContext -Root $Root
+    }
+    catch {
+        $global:AndroidProjectCheckLastState = "ERROR"
+        $global:AndroidProjectCheckLastExitCode = 2
+        Write-Output "ERROR/2 CONFIG_INVALID: $($_.Exception.Message)"
         return
     }
 
     if ($PlanOnly -or $ListOnly) {
-        Get-CheckPlan -Command $Command -Context $context -Full:$Full -WithoutDeps:$WithoutDeps -InitVerification:$InitVerification -EnsureConfig:$EnsureConfig -AllowExternalAI:$AllowExternalAI -Provider $Provider |
+        Get-CheckPlan -Command $Command -Context $context -Full:$Full -WithoutDeps:$WithoutDeps -InitVerification:$InitVerification -EnsureConfig:$EnsureConfig -CurrentCommit:$CurrentCommit -AllowExternalAI:$AllowExternalAI -Provider $Provider |
             ForEach-Object { Write-Output $_ }
         return
     }
@@ -2818,7 +2953,7 @@ function Invoke-AndroidProjectCheck {
             $results += Invoke-OsvScanCommand -Context $context
         }
         "codeql-check" {
-            $results += Invoke-CodeQlCheckCommand -Context $context
+            $results += Invoke-CodeQlCheckCommand -Context $context -CurrentCommit:$CurrentCommit
         }
         "dependabot-check" {
             $results += Invoke-DependabotCheckCommand -Context $context -EnsureConfig:$EnsureConfig
