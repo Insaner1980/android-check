@@ -1,0 +1,92 @@
+{
+  "schemaVersion": 1,
+  "verifiedAt": "2026-07-28",
+  "installDuringChecks": false,
+  "tools": [
+    {
+      "id": "semgrep",
+      "version": "1.171.0",
+      "commands": ["semgrep"],
+      "versionArguments": ["--version"],
+      "localExecutable": "semgrep.exe",
+      "source": "https://pypi.org/project/semgrep/1.171.0/"
+    },
+    {
+      "id": "osv-scanner",
+      "version": "2.4.0",
+      "commands": ["osv-scanner"],
+      "versionArguments": ["--version"],
+      "localExecutable": "osv-scanner.exe",
+      "source": "https://github.com/google/osv-scanner/releases/tag/v2.4.0",
+      "artifactUrl": "https://github.com/google/osv-scanner/releases/download/v2.4.0/osv-scanner_windows_amd64.exe",
+      "archiveType": "file",
+      "windowsAmd64Sha256": "0cdd113610126d5dfd5e12ad0e0b4f3e879291ff19bb43b0c52ed2f2c2df1a37"
+    },
+    {
+      "id": "gitleaks",
+      "version": "8.30.1",
+      "commands": ["gitleaks"],
+      "versionArguments": ["version"],
+      "localExecutable": "gitleaks.exe",
+      "source": "https://github.com/gitleaks/gitleaks/releases/tag/v8.30.1",
+      "artifactUrl": "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_windows_x64.zip",
+      "archiveType": "zip",
+      "archiveExecutable": "gitleaks.exe",
+      "windowsAmd64Sha256": "d29144deff3a68aa93ced33dddf84b7fdc26070add4aa0f4513094c8332afc4e"
+    },
+    {
+      "id": "trufflehog",
+      "version": "3.96.0",
+      "commands": ["trufflehog"],
+      "versionArguments": ["--version"],
+      "localExecutable": "trufflehog.exe",
+      "source": "https://github.com/trufflesecurity/trufflehog/releases/tag/v3.96.0",
+      "artifactUrl": "https://github.com/trufflesecurity/trufflehog/releases/download/v3.96.0/trufflehog_3.96.0_windows_amd64.tar.gz",
+      "archiveType": "tar.gz",
+      "archiveExecutable": "trufflehog.exe",
+      "windowsAmd64Sha256": "fbf918c52a1f29be96344e1c4696fe019cfc34fb1184fab31cf3e8347917b43a"
+    },
+    {
+      "id": "pmd",
+      "version": "7.26.0",
+      "commands": ["pmd", "pmd.bat"],
+      "versionArguments": ["--version"],
+      "localExecutable": "bin/pmd.bat",
+      "source": "https://github.com/pmd/pmd/releases/tag/pmd_releases/7.26.0",
+      "artifactUrl": "https://github.com/pmd/pmd/releases/download/pmd_releases%2F7.26.0/pmd-dist-7.26.0-bin.zip",
+      "archiveType": "zip",
+      "archiveExecutable": "bin/pmd.bat",
+      "windowsAmd64Sha256": "9f55cb7ff0e9f9a66dd2f005eaa370e84c8a4cd971b134aa14a930c4a283ebc9"
+    },
+    {
+      "id": "mobsfscan",
+      "version": "0.4.5",
+      "commands": ["mobsfscan"],
+      "versionArguments": ["--version"],
+      "localExecutable": "mobsfscan.exe",
+      "source": "https://pypi.org/project/mobsfscan/0.4.5/",
+      "packageSha256": "81f2ebcb75c3da9fa763fa74142e3220a88a3565a78571bd21ab075c45eaa01b"
+    },
+    {
+      "id": "deepsec",
+      "version": "2.2.9",
+      "commands": ["deepsec"],
+      "versionArguments": ["--version"],
+      "localExecutable": "deepsec.cmd",
+      "source": "https://www.npmjs.com/package/deepsec/v/2.2.9",
+      "packageSha256": "6861ce3966103b7f434ff126b1980d127c258263c05c7876471e009954e58d56"
+    },
+    {
+      "id": "github-cli",
+      "version": "2.96.0",
+      "commands": ["gh"],
+      "versionArguments": ["--version"],
+      "localExecutable": "bin/gh.exe",
+      "source": "https://github.com/cli/cli/releases/tag/v2.96.0",
+      "artifactUrl": "https://github.com/cli/cli/releases/download/v2.96.0/gh_2.96.0_windows_amd64.zip",
+      "archiveType": "zip",
+      "archiveExecutable": "bin/gh.exe",
+      "windowsAmd64Sha256": "c2d6acc935cd2f00e2144d7e036d5cd82e6b6bd5594e8c75aa75ef2a4ed6aac3"
+    }
+  ]
+}

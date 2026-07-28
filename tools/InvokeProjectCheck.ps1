@@ -17,7 +17,9 @@ param(
     [switch]$Scan,
     [switch]$Report,
     [switch]$ReportCustom,
-    [switch]$Revalidate
+    [switch]$Revalidate,
+    [switch]$AllowExternalAI,
+    [string]$Provider
 )
 
 $modulePath = Join-Path $PSScriptRoot "AndroidProjectChecks.psm1"

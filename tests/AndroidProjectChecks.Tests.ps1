@@ -1,6 +1,7 @@
 #Requires -Version 5.1
 
 $ErrorActionPreference = "Stop"
+$env:ANDROID_CHECK_ALLOW_LEGACY_CONFIG = "1"
 
 $workspaceRoot = Split-Path -Parent $PSScriptRoot
 $modulePath = Join-Path $workspaceRoot "tools\AndroidProjectChecks.psm1"
@@ -173,7 +174,7 @@ try {
     Invoke-AndroidProjectCheck -Command "dependency-check" -Root $staleDependencyCheckReportRoot 6>&1 | Out-Null
     $dependencyCheckReport = Get-Content -Raw -LiteralPath (Join-Path $staleDependencyCheckReportRoot "reports\security-deps.txt")
     Assert-True (-not $dependencyCheckReport.Contains("STALE-CVE")) "Epaonnistunut OWASP-ajo ei saa parsia vanhaa dependency-check-report.json-tiedostoa."
-    Assert-Equal 1 $global:AndroidProjectCheckLastExitCode "Epaonnistunut OWASP-ajo pitaa palauttaa virheena."
+    Assert-Equal 2 $global:AndroidProjectCheckLastExitCode "Epaonnistunut OWASP-ajo pitaa palauttaa teknisena virheena."
 }
 finally {
     if (Test-Path -LiteralPath $staleDependencyCheckReportRoot) {
@@ -268,9 +269,9 @@ foreach ($root in $projectRoots) {
     Assert-True ($plan -match "android-check") "$root security-check -Full ei sisalla android-checkia."
 }
 
-Assert-True ($moduleSource -match "Resolve-OsvScannerExecutable") "OSV-resoluutio ei tue projektikohtaista tyokalua."
-Assert-True ($moduleSource -match "android-check-tools") "OSV-tyokalua ei asenneta projektikohtaiseen .gradle-hakemistoon."
-Assert-True ($moduleSource -match "api.github.com/repos/google/osv-scanner/releases/latest") "OSV-resoluutio ei hae uusinta releasea GitHubista."
+Assert-True ($moduleSource -match "Resolve-OsvScannerExecutable") "OSV-resoluutio ei käytä lukittua työkalua."
+Assert-True ($moduleSource -match "Resolve-LockedToolExecutable") "Tarkistustyökalujen yhteinen versiolukitus puuttuu."
+Assert-True ($moduleSource -match "config\\tools\.lock\.json") "Tarkistustyökalujen lukitustiedostoa ei lueta."
 Assert-True ($moduleSource -match "Test-OsvFilteredPackageLine") "OSV:n filtered package -rivit eivat suodatu terminaalista."
 Assert-True ($moduleSource -match "Invoke-OsvNativeReport") "OSV-ajo ei kaappaa stdout/stderr-virtoja puhtaana tekstina."
 Assert-True ($moduleSource -match "OSV-yhteenveto") "OSV-ajo ei kirjoita JSON-pohjaista yhteenvetoa."
@@ -279,16 +280,44 @@ Assert-True ($moduleSource.Contains('"--experimental-exclude", ".worktrees"')) "
 Assert-True ($moduleSource.Contains('"--experimental-exclude", "caches"')) "OSV-ajo ei rajaa projektin paikallista caches-hakemistoa."
 Assert-True ($moduleSource -match "Resolve-GitleaksExecutable") "Gitleaks-resoluutio ei tue projektikohtaista tyokalua."
 Assert-True ($moduleSource -match "Resolve-TruffleHogExecutable") "TruffleHog-resoluutio ei tue projektikohtaista tyokalua."
-Assert-True ($moduleSource -match 'api.github.com/repos/\$Repository/releases/latest') "Secret scan -tyokalut eivat hae uusinta releasea GitHubista."
-Assert-True ($moduleSource -match "Confirm-ReleaseAssetChecksum") "Secret scan -tyokalataukset eivat tarkista SHA256-summaa."
 Assert-True ($moduleSource -match "Resolve-PmdExecutable") "PMD-resoluutio ei tue projektikohtaista tyokalua."
-Assert-True ($moduleSource -match "api.github.com/repos/pmd/pmd/releases/latest") "PMD-resoluutio ei hae uusinta releasea GitHubista."
-Assert-True ($moduleSource -match "Confirm-GitHubReleaseAssetDigest") "PMD-lataus ei tarkista GitHubin SHA256-digestia."
+Assert-True (-not $moduleSource.Contains("releases/latest")) "Tavallinen tarkistusajo ei saa hakea muuttuvaa latest-releasea."
+Assert-True (-not $moduleSource.Contains("Invoke-WebRequest")) "Tavallinen tarkistusajo ei saa asentaa työkaluja verkosta."
 Assert-True ($moduleSource -match "Get-SecretScanExcludePatterns") "Secret scan ei rajaa generoitujen hakemistojen kohinaa."
 Assert-True ($moduleSource.Contains('(^|[\\/])caches([\\/]|$)')) "Secret scan ei rajaa projektin paikallista caches-hakemistoa."
 Assert-True ($moduleSource.Contains('(^|[\\/])jdks([\\/]|$)')) "Secret scan ei rajaa projektin paikallista jdks-toolchain-hakemistoa."
-Assert-True ($moduleSource -match "debug\\.credentials\\.properties") "Secret scan ei rajaa paikallisia debug-credentialeja."
-Assert-True ($moduleSource -match "google-services\\.json") "Secret scan ei rajaa Firebase-konfiguraatiota."
+Assert-True (-not $moduleSource.Contains('(^|[\\/])debug\.credentials\.properties$')) "Secret scan ei saa ohittaa koko debug.credentials.properties-tiedostoa."
+Assert-True (-not $moduleSource.Contains('(^|[\\/])app[\\/]google-services\.json$')) "Secret scan ei saa ohittaa koko google-services.json-tiedostoa."
+
+$fixtureSecret = "fixture-secret-" + [guid]::NewGuid().ToString("N")
+$truffleTestRoot = "C:\Dev\dBcheck"
+$truffleFixture = [ordered]@{
+    DetectorName = "FixtureDetector"
+    DetectorType = 999
+    SourceType = 15
+    Verified = $false
+    Raw = $fixtureSecret
+    RawV2 = $fixtureSecret
+    Redacted = "fixture"
+    ExtraData = @{ token = $fixtureSecret }
+    SourceMetadata = @{
+        Data = @{
+            Filesystem = @{
+                file = Join-Path $truffleTestRoot "app\src\main\Fixture.kt"
+                line = 42
+            }
+        }
+    }
+} | ConvertTo-Json -Compress -Depth 8
+$androidModule = Get-Module AndroidProjectChecks
+$safeTruffleResults = @(& $androidModule {
+    param($JsonLines, $Root)
+    ConvertTo-SafeTruffleHogResults -JsonLines $JsonLines -Root $Root
+} $truffleFixture $truffleTestRoot)
+$safeTruffleJson = $safeTruffleResults | ConvertTo-Json -Depth 8
+Assert-Equal 1 $safeTruffleResults.Count "TruffleHog-fixturen turvallinen löydös puuttuu."
+Assert-True (-not $safeTruffleJson.Contains($fixtureSecret)) "TruffleHog-sanitaatio vuotaa raakasecretin."
+Assert-True ($safeTruffleJson -notmatch '"Raw(V2)?"') "TruffleHog-sanitaatio säilyttää raakakentän."
 
 Assert-Equal $wrapperNames.Count (@($wrapperNames | Sort-Object -Unique).Count) "Komentolyhenteissa on duplikaatti."
 $planTestRoot = "C:\Dev\dBcheck"
@@ -348,7 +377,7 @@ try {
     Assert-True (Test-Path -LiteralPath $broadOsvReportPath) "osv-scan ei kirjoita raporttia liian laajasta Maven-ignoreesta."
     $broadOsvReport = Get-Content -Raw -LiteralPath $broadOsvReportPath
     Assert-True ($broadOsvReport -match "liian laajan") "osv-scan ei pysahdy liian laajaan Maven-ignoreen."
-    Assert-Equal 1 $global:AndroidProjectCheckLastExitCode "osv-scan ei palauta virhetta liian laajasta Maven-ignoresta."
+    Assert-Equal 2 $global:AndroidProjectCheckLastExitCode "osv-scan ei palauta teknista virhetta liian laajasta Maven-ignoresta."
 }
 finally {
     if (Test-Path -LiteralPath $broadOsvRoot) {
@@ -403,7 +432,7 @@ if ($mobSfStart -ge 0 -and $deepSecStart -gt $mobSfStart) {
     Assert-Regression ($mobSfSource.Contains('"--exit-warning"')) "MobSFscan-loydosten pitaa palauttaa virhe --exit-warning-valitsimella."
     Assert-Regression ($mobSfSource -match "mobSfSummary\.FindingCount") "MobSFscan-JSON-loydokset pitaa varmistaa exit-koodista riippumatta."
 }
-Assert-Regression ($owaspSource -match "missingReportCode") "Puuttuvan OWASP JSON -raportin pitaa muuttaa onnistunutkin tyokalukoodi virheeksi."
+Assert-Regression ($owaspSource -match '"REPORT_MISSING"') "Puuttuvan OWASP JSON -raportin pitaa muuttua tekniseksi raporttivirheeksi."
 if ($deepSecStart -ge 0) {
     $androidCheckStart = $moduleSource.IndexOf("function Invoke-AndroidCheckCommand")
     if ($androidCheckStart -gt $deepSecStart) {
@@ -417,7 +446,7 @@ $invokeStart = $moduleSource.IndexOf("function Invoke-AndroidProjectCheck")
 Assert-Regression ($summaryStart -ge 0 -and $invokeStart -gt $summaryStart) "Write-CheckSummary-lohkoa ei loytynyt."
 if ($summaryStart -ge 0 -and $invokeStart -gt $summaryStart) {
     $summarySource = $moduleSource.Substring($summaryStart, $invokeStart - $summaryStart)
-    Assert-Regression ($summarySource -match 'if \(\$result\.Skipped -and \$exitCode -eq 0\)') "SKIPPED-tarkistus ei saa jattaa kokonaisajoa onnistuneeksi."
+    Assert-Regression ($summarySource -match 'Get-AggregateCheckState') "Yhteenvedon pitää käyttää semanttista tilaprioriteettia."
 }
 
 $codeQlStart = $moduleSource.IndexOf("function Invoke-CodeQlCheckCommand")
@@ -461,6 +490,10 @@ try {
     )
     Set-Content -LiteralPath (Join-Path $customToolRoot "pmd.cmd") -Encoding ascii -Value @(
         '@echo off',
+        'if "%1"=="--version" (',
+        '  echo PMD 7.26.0',
+        '  exit /b 0',
+        ')',
         'echo %*>>"%PMD_TEST_LOG%"',
         'exit /b 0'
     )

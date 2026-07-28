@@ -11,7 +11,7 @@ Rakennetaan aktiivisille Android-projekteille sama komentomalli: `lc` hoitaa nor
 | Komento | Pitkä nimi | Sisältö |
 |---|---|---|
 | `lc` | `lint-check` | `ktlintCheck`, `:app:detekt`, Android Lint, raportit `reports/ktlint.txt`, `reports/detekt.txt`, `reports/lint.txt`. |
-| `ac` | `android-check` | Android-spesifi security: projektin Semgrep Android-säännöt, `mobsfscan`, DeepSec custom matcherit. |
+| `ac` | `android-check` | Android-spesifi security: projektin Semgrep Android-säännöt ja `mobsfscan`. DeepSec ei kuulu koontiajoon. |
 | `dc` | `dependency-check` | Gradle dependency verification, OSV-Scanner, OWASP Dependency-Check. |
 | `ss` | `secret-scan` | Gitleaks + TruffleHog + tarvittaessa Semgrep secrets. |
 | `ds` | `deep-sec` | Pelkkä DeepSec: `scan`, `report:custom`, `report`, `revalidate`. |
@@ -23,7 +23,7 @@ Rakennetaan aktiivisille Android-projekteille sama komentomalli: `lc` hoitaa nor
 | `cs` | `compose-stability` | Skydoves Compose Stability Analyzer `:app:stabilityCheck`, raportti `reports/compose-stability.txt`, kun Gradle-plugin on projektissa käytössä. |
 | `cr` | `compose-rules` | mrmans0n compose-rules ktlint/detekt-polkujen kautta, raportit `reports/compose-rules-ktlint.txt` ja `reports/compose-rules-detekt.txt`. |
 | `ga` | `google-android-security` | Google Android Security Lints Android Lintin kautta, raportti `reports/google-android-security.txt`. |
-| `sc` | `security-check` | Yhdistetty ajo: `dc`, `ss` ja kevyt Semgrep; `-Full` lisää `ac`/DeepSecin. |
+| `sc` | `security-check` | Yhdistetty ajo: `dc`, `ss` ja kevyt Semgrep; `-Full` lisää `ac`:n, mutta ei DeepSecia. |
 
 **Toteutusmuutokset**
 
@@ -31,7 +31,7 @@ Rakennetaan aktiivisille Android-projekteille sama komentomalli: `lc` hoitaa nor
 - Lisää jokaiseen projektiin ohuet kaksikirjaimiset wrapperit `tools/lc.ps1`, `tools/ac.ps1`, `tools/dc.ps1`, `tools/ss.ps1`, `tools/ds.ps1`, `tools/ms.ps1`, `tools/os.ps1`, `tools/ql.ps1`, `tools/db.ps1`, `tools/pc.ps1`, `tools/cs.ps1`, `tools/cr.ps1`, `tools/ga.ps1` ja `tools/sc.ps1`, jotka kutsuvat samaa keskitettyä moduulia.
 - Päivitä PowerShell-profiiliin funktiot `ac`, `dc`, `ss`, `ds`, `ms`, `os`, `ql`, `db`, `pc`, `cs`, `cr`, `ga` sekä pitkät nimet. Profiili poistaa `Alias:ac`-aliaksen ennen `ac`-funktion luontia.
 - Tee `lc`:stä aidosti projektikohtainen lisäämällä jokaiselle aktiiviselle projektille oma `tools/lc.ps1`, jotta komento ei enää putoa fallbackiin.
-- Lisää puuttuvat asennusohjeet ja skip-logiikka: jos automaattisesti cachetettava `osv-scanner`, `gitleaks`, `trufflehog` tai PMD ei ratkea, skripti kirjoittaa raporttiin täsmällisen install-komennon; jos `mobsfscan` puuttuu PATHista, se skipataan selkeällä viestillä.
+- Lukitse ulkoiset tyokalut tiedostoon `config/tools.lock.json`. Tavallinen tarkistusajo ei lataa tai asenna tyokaluja, vaan puuttuva tai vaaranversion tyokalu tuottaa teknisen virheen. Erillinen `tools/Install-AndroidCheckTools.ps1` näyttää oletuksena vain asennussuunnitelman.
 - Päivitä `AGENTS.md` ja `memory/MEMORY.md` jokaisessa projektissa, koska tarkistusvastuut ja kehitystyön komentovirta muuttuvat.
 
 **Projektikohtaiset erot**
@@ -49,4 +49,4 @@ Rakennetaan aktiivisille Android-projekteille sama komentomalli: `lc` hoitaa nor
 
 **Oletukset**
 
-`reports/` pysyy gitignoressa. OSV-Scanner, Gitleaks, TruffleHog ja PMD voidaan ladata projektikohtaiseen `.gradle/android-check-tools`-cacheen; muut ulkoiset työkalut näyttävät täsmälliset asennuskomennot. `ac` saa korvata PowerShellin `Add-Content`-aliaksen, koska se oli käyttäjän toivoma Android security -komento.
+`reports/` pysyy gitignoressa. Lukitut binaarityokalut voidaan asentaa vain erillisella asennuskomennolla yhteiseen `.tools/`-hakemistoon. `ac` saa korvata PowerShellin `Add-Content`-aliaksen, koska se oli käyttäjän toivoma Android security -komento.
