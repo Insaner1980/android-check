@@ -101,7 +101,10 @@ function Enter-CheckRun {
     )
 
     New-Item -ItemType Directory -Force -Path $ReportsRoot | Out-Null
-    $lockPath = Join-Path $ReportsRoot '.android-check.lock'
+    $projectRoot = Split-Path -Parent ([IO.Path]::GetFullPath($ReportsRoot))
+    $lockRoot = Join-Path $projectRoot '.gradle\android-check-runtime'
+    New-Item -ItemType Directory -Force -Path $lockRoot | Out-Null
+    $lockPath = Join-Path $lockRoot 'run.lock'
     try {
         $lockStream = [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
     }

@@ -137,7 +137,9 @@ try {
     [Environment]::SetEnvironmentVariable("DEPENDENCY_CHECK_AUTO_UPDATE", $null, "Process")
     Invoke-AndroidProjectCheck -Command "dependency-check" -Root $existingDependencyCheckDbRoot 6>&1 | Out-Null
     $dependencyCheckEnvironmentText = Get-Content -Raw -LiteralPath (Join-Path $existingDependencyCheckDbRoot "dependency-check-env.txt")
+    $dependencyCheckSummaryText = Get-Content -Raw -LiteralPath (Join-Path $existingDependencyCheckDbRoot "reports\security-deps.txt")
     Assert-True (-not $dependencyCheckEnvironmentText.Contains("autoUpdate=false")) "OWASP Dependency-Check ei saa pakottaa autoUpdate=false vain siksi, etta paikallinen tietokanta on olemassa."
+    Assert-True ($dependencyCheckSummaryText.Contains("Ei loydoksia.")) "OWASP-wrapperin pitaa parsia nykyajon projektin reports-hakemistoon tuottama JSON staging-ajoon."
 }
 finally {
     [Environment]::SetEnvironmentVariable("DEPENDENCY_CHECK_AUTO_UPDATE", $previousDependencyCheckAutoUpdate, "Process")
@@ -385,6 +387,42 @@ finally {
         $resolvedBroadOsvRoot = (Resolve-Path -LiteralPath $broadOsvRoot).Path
         Assert-True ($resolvedBroadOsvRoot.StartsWith($resolvedTempRootBase, [System.StringComparison]::OrdinalIgnoreCase)) "Valiaikainen testihakemisto ei ole temp-hakemiston alla."
         Remove-Item -LiteralPath $resolvedBroadOsvRoot -Recurse -Force
+    }
+}
+
+$ignoredVulnConfigPath = Join-Path $tempRootBase "android-check-osv-ignored-$([guid]::NewGuid().ToString('N')).toml"
+try {
+    Set-Content -LiteralPath $ignoredVulnConfigPath -Encoding utf8 -Value @(
+        '[[IgnoredVulns]]',
+        'id = "GHSA-example-expiring"',
+        'reason = "Bounded regression fixture."'
+    )
+    $missingExpiryError = & $androidModule {
+        param($Path)
+        Get-OsvIgnoredVulnConfigError -Path $Path
+    } $ignoredVulnConfigPath
+    Assert-True ($missingExpiryError -match "ignoreUntil") "OSV IgnoredVulns -poikkeus ilman maarapaivaa ei pysay fail-closed."
+
+    Set-Content -LiteralPath $ignoredVulnConfigPath -Encoding utf8 -Value @(
+        '[[IgnoredVulns]]',
+        'id = "GHSA-example-expiring"',
+        'ignoreUntil = 2099-12-31',
+        'reason = "Bounded regression fixture."'
+    )
+    $validIgnoredVulnError = & $androidModule {
+        param($Path)
+        Get-OsvIgnoredVulnConfigError -Path $Path
+    } $ignoredVulnConfigPath
+    Assert-True ([string]::IsNullOrWhiteSpace([string]$validIgnoredVulnError)) "Voimassa oleva ja perusteltu OSV IgnoredVulns -poikkeus hylattiin."
+
+    $advisoryFilterLineDetected = & $androidModule {
+        Test-OsvFilteredPackageLine -Line "GHSA-example-expiring and 1 alias have been filtered out because: bounded fixture"
+    }
+    Assert-True $advisoryFilterLineDetected "OSV:n advisory-kohtainen filtered out -rivi ei kasvata suodatettujen loydosten maaraa."
+}
+finally {
+    if (Test-Path -LiteralPath $ignoredVulnConfigPath) {
+        Remove-Item -LiteralPath $ignoredVulnConfigPath -Force
     }
 }
 

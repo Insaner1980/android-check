@@ -1325,7 +1325,7 @@ function Resolve-OsvScannerExecutable {
 function Test-OsvFilteredPackageLine {
     param([Parameter(Mandatory)]$Line)
 
-    return ([string]$Line) -match "^Package .+ has been filtered out because:"
+    return ([string]$Line) -match "^.+ ha(?:s|ve) been filtered out because:"
 }
 
 function Add-OsvNativeOutput {
@@ -1497,6 +1497,77 @@ function Test-OsvConfigHasBroadPackageIgnore {
     return $insidePackageOverride -and (Test-OsvPackageOverrideBlock -Lines $currentBlock)
 }
 
+function Get-OsvIgnoredVulnConfigError {
+    param([Parameter(Mandatory)][string]$Path)
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        return $null
+    }
+
+    $blocks = [System.Collections.Generic.List[object]]::new()
+    $currentBlock = $null
+    foreach ($line in (Get-Content -LiteralPath $Path -Encoding utf8)) {
+        $trimmed = $line.Trim()
+        if ($trimmed -match '^\[\[IgnoredVulns\]\]') {
+            if ($null -ne $currentBlock) {
+                $blocks.Add(@($currentBlock))
+            }
+            $currentBlock = [System.Collections.Generic.List[string]]::new()
+            continue
+        }
+        if ($trimmed -match '^\[\[') {
+            if ($null -ne $currentBlock) {
+                $blocks.Add(@($currentBlock))
+                $currentBlock = $null
+            }
+            continue
+        }
+        if ($null -ne $currentBlock) {
+            $currentBlock.Add($line)
+        }
+    }
+    if ($null -ne $currentBlock) {
+        $blocks.Add(@($currentBlock))
+    }
+
+    $ids = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($block in $blocks) {
+        $values = @{}
+        foreach ($line in $block) {
+            $withoutComment = ($line -replace "\s+#.*$", "").Trim()
+            if ($withoutComment -notmatch '^(id|reason|ignoreUntil)\s*=\s*(.+)$') {
+                continue
+            }
+            $name = $Matches[1]
+            $value = $Matches[2].Trim()
+            if ($value.Length -ge 2 -and $value.StartsWith('"') -and $value.EndsWith('"')) {
+                $value = $value.Substring(1, $value.Length - 2)
+            }
+            $values[$name] = $value
+        }
+
+        foreach ($requiredName in @("id", "reason", "ignoreUntil")) {
+            if (-not $values.ContainsKey($requiredName) -or [string]::IsNullOrWhiteSpace([string]$values[$requiredName])) {
+                $label = if ($values.ContainsKey("id")) { [string]$values["id"] } else { "<missing-id>" }
+                return "OSV IgnoredVulns -poikkeus '$label' puuttuu pakollinen $requiredName-kenttä."
+            }
+        }
+        if (-not $ids.Add([string]$values["id"])) {
+            return "OSV IgnoredVulns -poikkeus '$($values["id"])' on määritelty useammin kuin kerran."
+        }
+
+        $ignoreUntil = [datetime]::MinValue
+        if (-not [datetime]::TryParseExact([string]$values["ignoreUntil"], "yyyy-MM-dd", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$ignoreUntil)) {
+            return "OSV IgnoredVulns -poikkeuksen '$($values["id"])' ignoreUntil ei ole muodossa yyyy-MM-dd."
+        }
+        if ($ignoreUntil.Date -lt (Get-Date).Date) {
+            return "OSV IgnoredVulns -poikkeus '$($values["id"])' vanheni $($values["ignoreUntil"])."
+        }
+    }
+
+    return $null
+}
+
 function Add-OsvScanSummary {
     param(
         [Parameter(Mandatory)][string]$ReportPath,
@@ -1507,7 +1578,10 @@ function Add-OsvScanSummary {
     if ($FilteredCount -lt 0) {
         $FilteredCount = 0
         if (Test-Path -LiteralPath $ReportPath) {
-            $FilteredCount = @(Select-String -LiteralPath $ReportPath -Pattern "^Package .+ has been filtered out because:").Count
+            $FilteredCount = @(
+                Get-Content -LiteralPath $ReportPath -Encoding utf8 |
+                    Where-Object { Test-OsvFilteredPackageLine -Line $_ }
+            ).Count
         }
     }
 
@@ -1520,8 +1594,8 @@ function Add-OsvScanSummary {
             "JSON-tuloskohteet: $($jsonSummary.ResultCount)"
             "JSON-paketit joissa loydoksia: $($jsonSummary.PackageCount)"
             "JSON-loydokset: $($jsonSummary.FindingCount)"
-            "Suodatettuja paketteja raportissa: $FilteredCount"
-            "Suodatetut Package-rivit tallennettiin raporttiin, mutta piilotettiin terminaalista."
+            "Suodatettuja löydöksiä raportissa: $FilteredCount"
+            "Suodatettujen löydösten perustelut tallennettiin raporttiin, mutta piilotettiin terminaalista."
         )
         Add-Content -LiteralPath $ReportPath -Encoding utf8 -Value $lines
         $lines | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { Write-Host $_ }
@@ -1533,7 +1607,7 @@ function Add-OsvScanSummary {
             "OSV-yhteenveto"
             "JSON: $JsonPath"
             "OSV JSON -raporttia ei voitu tulkita: $($_.Exception.Message)"
-            "Suodatettuja paketteja raportissa: $FilteredCount"
+            "Suodatettuja löydöksiä raportissa: $FilteredCount"
         )
         Add-Content -LiteralPath $ReportPath -Encoding utf8 -Value $lines
         $lines | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { Write-Host $_ }
@@ -1555,6 +1629,17 @@ function Invoke-OsvScanCommand {
             "gradle\osv-scanner.toml sisältää liian laajan [[PackageOverrides]] ignore = true -säännön.",
             "Rajaa OSV-poikkeukset pakettikohtaisesti name/group-kentällä tai käytä IgnoredVulns-poikkeuksia perusteluineen.",
             "Laaja ecosystem- tai koko metadata -ignore tekee OSV-raportista väärän vihreän Android-projektien Maven-riippuvuuksille."
+        )
+        return New-CheckResult -Name "osv-scanner" -Report $reportPath -ExitCode 2 -State "ERROR" -ReasonCode "CONFIG_INVALID"
+    }
+
+    $ignoredVulnConfigError = Get-OsvIgnoredVulnConfigError -Path $configPath
+    if (-not [string]::IsNullOrWhiteSpace([string]$ignoredVulnConfigError)) {
+        Ensure-ReportsDir -Context $Context
+        Write-ReportHeader -Path $reportPath -Title "osv-scanner" -Context $Context -CommandText "osv-scanner config validation"
+        Add-Content -LiteralPath $reportPath -Encoding utf8 -Value @(
+            $ignoredVulnConfigError,
+            "Jokainen [[IgnoredVulns]] tarvitsee yksilöllisen id:n, perustelun ja määräajan kentässä ignoreUntil = yyyy-MM-dd."
         )
         return New-CheckResult -Name "osv-scanner" -Report $reportPath -ExitCode 2 -State "ERROR" -ReasonCode "CONFIG_INVALID"
     }
@@ -1596,6 +1681,8 @@ function Invoke-OwaspDependencyCheck {
     $rawReportPath = Join-Path $Context.ReportsDir "security-deps-raw.txt"
     $jsonReportPath = Join-Path $Context.ReportsDir "dependency-check-report.json"
     $htmlReportPath = Join-Path $Context.ReportsDir "dependency-check-report.html"
+    $generatedJsonReportPath = Join-Path $Context.ReportsRoot "dependency-check-report.json"
+    $generatedHtmlReportPath = Join-Path $Context.ReportsRoot "dependency-check-report.html"
     $dataDir = Join-Path $Context.Root ".gradle\dependency-check-data"
     $gradleHome = Join-Path $Context.Root ".gradle\security-check-home"
     $task = if ($env:DEPENDENCY_CHECK_TASK) { $env:DEPENDENCY_CHECK_TASK } else { $Context.Config.DependencyCheckTask }
@@ -1619,10 +1706,18 @@ function Invoke-OwaspDependencyCheck {
     Set-Content -LiteralPath $rawReportPath -Encoding utf8 -Value @()
     Remove-Item -LiteralPath $jsonReportPath -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $htmlReportPath -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $generatedJsonReportPath -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $generatedHtmlReportPath -Force -ErrorAction SilentlyContinue
     $gradle = Get-GradleExecutable -Context $Context
     $args = @("--no-daemon", $task, "--no-configuration-cache", "--console=plain")
     $code = Invoke-NativeReport -Executable $gradle -Arguments $args -WorkingDirectory $Context.Root -ReportPath $rawReportPath -Title "owasp dependency-check raw" -Context $Context -Environment $envMap
     $nativeCode = $code
+    if (Test-Path -LiteralPath $generatedJsonReportPath -PathType Leaf) {
+        Copy-Item -LiteralPath $generatedJsonReportPath -Destination $jsonReportPath -Force
+    }
+    if (Test-Path -LiteralPath $generatedHtmlReportPath -PathType Leaf) {
+        Copy-Item -LiteralPath $generatedHtmlReportPath -Destination $htmlReportPath -Force
+    }
 
     Write-ReportHeader -Path $reportPath -Title "owasp dependency-check" -Context $Context -CommandText (Join-CommandText -Executable $gradle -Arguments $args)
     if ($code -ne 0) {

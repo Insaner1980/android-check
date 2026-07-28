@@ -1,7 +1,10 @@
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName = "Plan")]
 param(
     [string[]]$Tool,
-    [switch]$Install
+    [Parameter(ParameterSetName = "Install")]
+    [switch]$Install,
+    [Parameter(ParameterSetName = "Plan")]
+    [switch]$PlanOnly
 )
 
 Set-StrictMode -Version Latest

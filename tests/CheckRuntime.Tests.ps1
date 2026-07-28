@@ -41,11 +41,15 @@ $tempRoot = Join-Path ([IO.Path]::GetTempPath()) "check-runtime-$([guid]::NewGui
 try {
     $reportsRoot = Join-Path $tempRoot 'reports'
     $run = Enter-CheckRun -ReportsRoot $reportsRoot -ProjectId fixture -Command lint-check
+    $normalizedReportsRoot = [IO.Path]::GetFullPath($reportsRoot).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+    $normalizedLockPath = [IO.Path]::GetFullPath($run.LockPath)
+    $lockIsOutsideReports = -not $normalizedLockPath.StartsWith($normalizedReportsRoot, [StringComparison]::OrdinalIgnoreCase)
     Set-Content -LiteralPath (Join-Path $run.StagingRoot 'lint.txt') -Encoding utf8 -Value 'fixture'
     $result = New-SemanticCheckResult -Name lint -State CLEAN -ReasonCode CLEAN -Report (Join-Path $run.StagingRoot 'lint.txt') -RunId $run.RunId
     Complete-CheckRun -Run $run -Results @($result)
     Exit-CheckRun -Run $run
 
+    Assert-True $lockIsOutsideReports 'Run lock must not be created inside the generated reports tree.'
     Assert-True (Test-Path -LiteralPath (Join-Path $run.FinalRoot 'manifest.json')) 'Run manifest was not published.'
     Assert-True (Test-Path -LiteralPath (Join-Path $reportsRoot 'lint.txt')) 'Compatibility report was not published.'
     $latest = Get-Content -Raw -LiteralPath (Join-Path $reportsRoot 'latest.json') | ConvertFrom-Json

@@ -25,6 +25,10 @@ $plan = & (Join-Path $root "tools\Install-AndroidCheckTools.ps1") 6>&1 | Out-Str
 Assert-True ($plan -match "PLAN_ONLY") "Asennusskriptin oletustila ei ole muutoksia tekematon."
 Assert-True ($plan -notmatch "ASENNETTU .+ ->") "PlanOnly ei saa asentaa tyokaluja."
 
+$explicitPlan = & (Join-Path $root "tools\Install-AndroidCheckTools.ps1") -PlanOnly 6>&1 | Out-String
+Assert-True ($explicitPlan -match "PLAN_ONLY") "Eksplisiittinen -PlanOnly ei toimi raporttien ohjeistamalla tavalla."
+Assert-True ($explicitPlan -notmatch "ASENNETTU .+ ->") "Eksplisiittinen -PlanOnly ei saa asentaa tyokaluja."
+
 $moduleSource = Get-Content -Raw -LiteralPath (Join-Path $root "tools\AndroidProjectChecks.psm1")
 Assert-True (-not $moduleSource.Contains("Invoke-WebRequest")) "Tavallinen tarkistusmoduuli ei saa ladata tyokaluja."
 Assert-True (-not $moduleSource.Contains("releases/latest")) "Tavallinen tarkistusmoduuli ei saa ratkaista latest-versiota."
