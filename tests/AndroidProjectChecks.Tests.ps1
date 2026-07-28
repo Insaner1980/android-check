@@ -264,11 +264,6 @@ foreach ($root in $projectRoots) {
     }
 
     $plan = Invoke-AndroidProjectCheck -Command "security-check" -Root $root -PlanOnly -Full 6>&1 | Out-String
-    if ((Split-Path -Leaf $root) -eq "FrameFix") {
-        Assert-True ($plan -match "CONFIG_INVALID") "FrameFixin likaisen suppression-muutoksen pitaa estaa tarkistus fail-closed-tilaan."
-        Assert-Equal 2 $global:AndroidProjectCheckLastExitCode "FrameFixin estetty poikkeusrekisteri ei palauta ERROR/2-tilaa."
-        continue
-    }
     Assert-True ($plan -match "dependency-check") "$root security-check -Full ei sisalla dependency-checkia."
     Assert-True ($plan -match "secret-scan") "$root security-check -Full ei sisalla secret-scania."
     Assert-True ($plan -match "android-check") "$root security-check -Full ei sisalla android-checkia."
