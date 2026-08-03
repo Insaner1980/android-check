@@ -1,3 +1,8 @@
+$safetyModulePath = Join-Path $PSScriptRoot "ProjectCheckSafety.psm1"
+Import-Module $safetyModulePath -Force -Scope Local -ErrorAction Stop
+$coreModulePath = Join-Path $PSScriptRoot "ProjectCheckCore.psm1"
+Import-Module $coreModulePath -Force -Scope Local -ErrorAction Stop
+
 $script:CommandNames = @{
     "lint-check"       = "lint-check"
     "android-check"    = "android-check"
@@ -14,6 +19,8 @@ $script:CommandNames = @{
     "google-android-security" = "google-android-security"
     "security-check"   = "security-check"
     "sentry"           = "sentry"
+    "build-check"      = "build-check"
+    "test-check"       = "test-check"
 }
 
 function Initialize-AndroidCheckEnvironment {
@@ -387,86 +394,118 @@ function Invoke-GradleTaskReport {
         [ValidateSet("None", "HighRisk", "GoogleSecurity")][string]$LintFindingPolicy = "None"
     )
 
+    if ($LintFindingPolicy -ne "None") {
+        return Invoke-ValidatedAndroidLintTask `
+            -Context $Context `
+            -Task $Task `
+            -ReportName $ReportName `
+            -Title $Title `
+            -ExtraArguments $ExtraArguments `
+            -Environment $Environment `
+            -LintFindingPolicy $LintFindingPolicy
+    }
+
     $gradle = Get-GradleExecutable -Context $Context
     $reportPath = Join-Path $Context.ReportsDir $ReportName
     $args = @("--no-daemon", $Task, "--console=plain") + $ExtraArguments
     $code = Invoke-NativeReport -Executable $gradle -Arguments $args -WorkingDirectory $Context.Root -ReportPath $reportPath -Title $Title -Context $Context -Environment $Environment
-    $advisoryCount = 0
-    if ($LintFindingPolicy -ne "None") {
-        $lintReportPath = Find-AndroidLintTextReport -Context $Context
-        $lintFindings = @()
-        if ($null -ne $lintReportPath) {
-            $lintFindings = @(Read-AndroidLintFindings -ReportPath $lintReportPath)
-        }
-
-        $blockingFindings = @(Get-AndroidLintBlockingFindings -Findings $lintFindings -Policy $LintFindingPolicy)
-        Add-AndroidLintReportDetails -ReportPath $reportPath -LintReportPath $lintReportPath -Findings $lintFindings -BlockingFindings $blockingFindings -Policy $LintFindingPolicy
-        $advisoryCount = [Math]::Max(0, $lintFindings.Count - $blockingFindings.Count)
-        if ($blockingFindings.Count -gt 0 -and $code -eq 0) {
-            $code = 1
-        }
-    }
-
-    return New-CheckResult -Name $Title -Report $reportPath -ExitCode $code -AdvisoryCount $advisoryCount
+    return New-CheckResult -Name $Title -Report $reportPath -ExitCode $code
 }
 
-function Find-AndroidLintTextReport {
-    param([Parameter(Mandatory)]$Context)
+function Invoke-ValidatedAndroidLintTask {
+    param(
+        [Parameter(Mandatory)]$Context,
+        [Parameter(Mandatory)][string]$Task,
+        [Parameter(Mandatory)][string]$ReportName,
+        [Parameter(Mandatory)][string]$Title,
+        [string[]]$ExtraArguments = @(),
+        [hashtable]$Environment = @{},
+        [Parameter(Mandatory)][ValidateSet("HighRisk", "GoogleSecurity")][string]$LintFindingPolicy
+    )
 
-    $searchRoots = @()
+    $runId = "lint-$([guid]::NewGuid().ToString('N'))"
+    $stagingRoot = Join-Path $Context.ReportsDir ".staging\$runId"
+    New-Item -ItemType Directory -Force -Path $stagingRoot | Out-Null
+    $runStartedAt = [datetimeoffset]::UtcNow
+    $gradle = Get-GradleExecutable -Context $Context
+    $gradleReportPath = Join-Path $stagingRoot "gradle.txt"
+    $args = @("--no-daemon", $Task, "--console=plain") + $ExtraArguments
+    $gradleExitCode = Invoke-NativeReport `
+        -Executable $gradle `
+        -Arguments $args `
+        -WorkingDirectory $Context.Root `
+        -ReportPath $gradleReportPath `
+        -Title $Title `
+        -Context $Context `
+        -Environment $Environment
+
+    $artifacts = [Collections.Generic.List[object]]::new()
+    $requiredScopes = [Collections.Generic.List[object]]::new()
     foreach ($module in $Context.Config.ApplicationModules) {
-        $searchRoots += @(
-            (Join-Path $module.AbsolutePath "build\reports"),
-            (Join-Path $module.AbsolutePath "build\intermediates\lint_intermediate_text_report")
-        )
+        $requiredScopes.Add([pscustomobject]@{ Module = $module.GradlePath; Variant = "debug" })
+        $reportRoot = Join-Path $module.AbsolutePath "build\reports"
+        if (-not (Test-Path -LiteralPath $reportRoot -PathType Container)) {
+            continue
+        }
+        $candidate = Get-ChildItem -LiteralPath $reportRoot -Recurse -File -ErrorAction SilentlyContinue |
+            Where-Object {
+                $_.Extension -in @(".xml", ".sarif") -and
+                $_.BaseName -match '^lint-results-(?<Variant>[^.]+)$' -and
+                [datetimeoffset]$_.LastWriteTimeUtc -ge $runStartedAt
+            } |
+            Sort-Object LastWriteTimeUtc -Descending |
+            Select-Object -First 1
+        if ($null -eq $candidate) {
+            continue
+        }
+        $variant = if ($candidate.BaseName -match '^lint-results-(?<Variant>[^.]+)$') {
+            $Matches.Variant.ToLowerInvariant()
+        } else {
+            "unknown"
+        }
+        $safeModuleName = $module.GradlePath.TrimStart(":").Replace(":", "-")
+        $stagedPath = Join-Path $stagingRoot "lint-results-$safeModuleName-$variant$($candidate.Extension.ToLowerInvariant())"
+        Copy-Item -LiteralPath $candidate.FullName -Destination $stagedPath
+        $artifacts.Add([pscustomobject]@{
+            Path = $stagedPath
+            Module = $module.GradlePath
+            Variant = $variant
+        })
     }
 
-    foreach ($attempt in 1..5) {
-        $candidates = @()
-        foreach ($searchRoot in $searchRoots) {
-            if (Test-Path -LiteralPath $searchRoot) {
-                $candidates += Get-ChildItem -LiteralPath $searchRoot -Recurse -File -Filter "lint-results-*.txt" -ErrorAction SilentlyContinue
-            }
-        }
-
-        if ($candidates.Count -gt 0) {
-            return ($candidates | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1).FullName
-        }
-
-        if ($attempt -lt 5) {
-            Start-Sleep -Milliseconds 100
-        }
+    $lintResult = Test-AndroidLintArtifacts `
+        -ProjectRoot $Context.Root `
+        -StagingRoot $stagingRoot `
+        -RunId $runId `
+        -RunStartedAt $runStartedAt `
+        -GradleExitCode $gradleExitCode `
+        -Artifacts @($artifacts) `
+        -RequiredScopes @($requiredScopes)
+    $blockingFindings = @(Get-AndroidLintBlockingFindings -Findings $lintResult.findings -Policy $LintFindingPolicy)
+    $advisoryCount = [Math]::Max(0, $lintResult.findingCount - $blockingFindings.Count)
+    $exitCode = if ($lintResult.state -eq "ERROR") {
+        2
+    } elseif ($blockingFindings.Count -gt 0) {
+        1
+    } else {
+        0
     }
 
-    return $null
-}
-
-function Read-AndroidLintFindings {
-    param([Parameter(Mandatory)][string]$ReportPath)
-
-    $findings = @()
-    foreach ($line in Get-Content -LiteralPath $ReportPath -Encoding utf8) {
-        $matched = $line -match '^(?<Path>.+):(?<Line>\d+): (?<Severity>Warning|Error): (?<Message>.+) \[(?<IssueId>[^\]]+)\]$'
-        if (-not $matched) {
-            $matched = $line -match '^(?<Path>.+): (?<Severity>Warning|Error): (?<Message>.+) \[(?<IssueId>[^\]]+)\]$'
-        }
-        if ($matched) {
-            $issueId = $Matches.IssueId
-            if ($issueId -match '^([A-Za-z0-9_]+)') {
-                $issueId = $Matches[1]
-            }
-
-            $findings += [pscustomobject]@{
-                Path = $Matches.Path
-                Line = if ($Matches.ContainsKey("Line")) { [int]$Matches.Line } else { 0 }
-                Severity = $Matches.Severity
-                Message = $Matches.Message
-                IssueId = $issueId
-            }
-        }
+    $reportPath = Join-Path $Context.ReportsDir $ReportName
+    $lines = @(
+        "$Title"
+        "Run: $runId"
+        "State: $($lintResult.state)"
+        "Reason: $($lintResult.reasonCode)"
+        "Policy: $LintFindingPolicy"
+        "Parsed findings: $($lintResult.findingCount)"
+        "Blocking findings: $($blockingFindings.Count)"
+    )
+    foreach ($finding in $lintResult.findings | Sort-Object issueId, path, line) {
+        $lines += "{0}: {1}:{2} {3}" -f $finding.issueId, $finding.path, $finding.line, $finding.message
     }
-
-    return $findings
+    Set-Content -LiteralPath $reportPath -Encoding utf8 -Value $lines
+    return New-CheckResult -Name $Title -Report $reportPath -ExitCode $exitCode -AdvisoryCount $advisoryCount
 }
 
 function Get-HighRiskAndroidLintIssueIds {
@@ -530,39 +569,6 @@ function Get-AndroidLintBlockingFindings {
     )
 }
 
-function Add-AndroidLintReportDetails {
-    param(
-        [Parameter(Mandatory)][string]$ReportPath,
-        [AllowNull()][string]$LintReportPath,
-        [object[]]$Findings = @(),
-        [object[]]$BlockingFindings = @(),
-        [Parameter(Mandatory)][string]$Policy
-    )
-
-    Add-Content -LiteralPath $ReportPath -Encoding utf8 -Value @("", "== Android lint text report ==")
-    if ([string]::IsNullOrWhiteSpace($LintReportPath)) {
-        Add-Content -LiteralPath $ReportPath -Encoding utf8 -Value "Android lint text report was not found under application module build reports."
-    } else {
-        Add-Content -LiteralPath $ReportPath -Encoding utf8 -Value "Source: $LintReportPath"
-        Add-Content -LiteralPath $ReportPath -Encoding utf8 -Value ""
-        Get-Content -LiteralPath $LintReportPath -Encoding utf8 | Add-Content -LiteralPath $ReportPath -Encoding utf8
-    }
-
-    Add-Content -LiteralPath $ReportPath -Encoding utf8 -Value @("", "== Android lint policy ==")
-    Add-Content -LiteralPath $ReportPath -Encoding utf8 -Value "Policy: $Policy"
-    Add-Content -LiteralPath $ReportPath -Encoding utf8 -Value "Parsed findings: $($Findings.Count)"
-
-    if ($BlockingFindings.Count -eq 0) {
-        Add-Content -LiteralPath $ReportPath -Encoding utf8 -Value "Blocking findings: 0"
-        return
-    }
-
-    Add-Content -LiteralPath $ReportPath -Encoding utf8 -Value "Blocking findings: $($BlockingFindings.Count)"
-    foreach ($finding in $BlockingFindings | Sort-Object IssueId, Path, Line) {
-        Add-Content -LiteralPath $ReportPath -Encoding utf8 -Value ("{0}: {1}:{2} {3}" -f $finding.IssueId, $finding.Path, $finding.Line, $finding.Message)
-    }
-}
-
 function Get-ProjectText {
     param([Parameter(Mandatory)]$Context)
 
@@ -609,13 +615,17 @@ function New-JsonScanSummary {
     param(
         [Parameter(Mandatory)][bool]$Valid,
         [Parameter(Mandatory)][int]$FindingCount,
-        [Parameter(Mandatory)][int]$ErrorCount
+        [Parameter(Mandatory)][int]$ErrorCount,
+        [int]$AllowedCount = 0,
+        [object[]]$Findings = @()
     )
 
     return [pscustomobject]@{
         Valid = $Valid
         FindingCount = $FindingCount
         ErrorCount = $ErrorCount
+        AllowedCount = $AllowedCount
+        Findings = @($Findings)
     }
 }
 
@@ -623,7 +633,9 @@ function Convert-SemgrepJsonToText {
     param(
         [Parameter(Mandatory)][string]$JsonPath,
         [Parameter(Mandatory)][string]$TextPath,
-        [Parameter(Mandatory)][string]$Title
+        [Parameter(Mandatory)][string]$Title,
+        $Exceptions = ([pscustomobject]@{ schemaVersion = 1; exceptions = @() }),
+        [switch]$SanitizeSecretResults
     )
 
     if (-not (Test-Path -LiteralPath $JsonPath)) {
@@ -635,16 +647,68 @@ function Convert-SemgrepJsonToText {
         $data = Get-Content -Raw -Encoding utf8 -LiteralPath $JsonPath | ConvertFrom-Json
         $results = @($data.results)
         $errors = @($data.errors)
+        $normalizedFindings = @(
+            foreach ($item in $results) {
+                $metadata = if ($null -ne $item.extra -and $null -ne $item.extra.PSObject.Properties["metadata"]) {
+                    $item.extra.metadata
+                } else {
+                    $null
+                }
+                [pscustomobject][ordered]@{
+                    tool = "secret-scan"
+                    ruleId = [string]$item.check_id
+                    path = ([string]$item.path).Replace("\", "/")
+                    key = if ($null -ne $metadata -and $null -ne $metadata.PSObject.Properties["secretKey"]) {
+                        [string]$metadata.secretKey
+                    } else {
+                        ""
+                    }
+                    kind = if ($null -ne $metadata -and $null -ne $metadata.PSObject.Properties["secretKind"]) {
+                        [string]$metadata.secretKind
+                    } else {
+                        [string]$item.check_id
+                    }
+                    line = if ($null -ne $item.start -and $null -ne $item.start.PSObject.Properties["line"]) {
+                        [int]$item.start.line
+                    } else {
+                        0
+                    }
+                }
+            }
+        )
+        $filteredFindings = Select-ActiveSecretFindings -Findings $normalizedFindings -Exceptions $Exceptions
+        $activeFindingKeys = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        foreach ($finding in @($filteredFindings.active)) {
+            [void]$activeFindingKeys.Add("$($finding.ruleId)`n$($finding.path)`n$($finding.line)")
+        }
+        $activeResults = @(
+            $results | Where-Object {
+                $line = if ($null -ne $_.start -and $null -ne $_.start.PSObject.Properties["line"]) {
+                    [int]$_.start.line
+                } else {
+                    0
+                }
+                $activeFindingKeys.Contains("$([string]$_.check_id)`n$(([string]$_.path).Replace('\', '/'))`n$line")
+            }
+        )
         $lines = @("== $Title ==")
-        if ($results.Count -eq 0) {
+        $lines += "Active findings: $($activeResults.Count)"
+        $lines += "Allowed findings: $($filteredFindings.allowedCount)"
+        if ($activeResults.Count -eq 0) {
             $lines += "Ei loydoksia."
         } else {
-            $lines += "Loydoksia: $($results.Count)"
-            foreach ($item in $results) {
+            $lines += "Loydoksia: $($activeResults.Count)"
+            foreach ($item in $activeResults) {
                 $path = if ($item.path) { $item.path } else { "?" }
                 $line = if ($item.start.line) { $item.start.line } else { "?" }
                 $checkId = if ($item.check_id) { $item.check_id } else { "?" }
-                $message = if ($item.extra.message) { $item.extra.message.Trim() } else { "" }
+                $message = if ($SanitizeSecretResults) {
+                    ""
+                } elseif ($item.extra.message) {
+                    $item.extra.message.Trim()
+                } else {
+                    ""
+                }
                 $lines += "- ${path}:${line} [$checkId] $message"
             }
         }
@@ -657,8 +721,20 @@ function Convert-SemgrepJsonToText {
         }
         $lines += "JSON: $JsonPath"
         Set-Content -LiteralPath $TextPath -Encoding utf8 -Value $lines
+        if ($SanitizeSecretResults) {
+            [pscustomobject][ordered]@{
+                results = @($filteredFindings.active)
+                errorCount = $errors.Count
+            } | ConvertTo-Json -Depth 20 |
+                Set-Content -LiteralPath $JsonPath -Encoding utf8
+        }
         $lines | ForEach-Object { Write-Host $_ }
-        return New-JsonScanSummary -Valid $true -FindingCount $results.Count -ErrorCount $errors.Count
+        return New-JsonScanSummary `
+            -Valid $true `
+            -FindingCount $activeResults.Count `
+            -ErrorCount $errors.Count `
+            -AllowedCount $filteredFindings.allowedCount `
+            -Findings @($filteredFindings.active)
     }
     catch {
         Add-Content -LiteralPath $TextPath -Encoding utf8 -Value "Semgrep-raportin parsinta epaonnistui: $($_.Exception.Message)"
@@ -672,7 +748,9 @@ function Invoke-SemgrepScan {
         [Parameter(Mandatory)][string]$Name,
         [Parameter(Mandatory)][string[]]$ConfigArgs,
         [Parameter(Mandatory)][string]$ReportName,
-        [Parameter(Mandatory)][string]$JsonReportName
+        [Parameter(Mandatory)][string]$JsonReportName,
+        $Exceptions = ([pscustomobject]@{ schemaVersion = 1; exceptions = @() }),
+        [switch]$SanitizeSecretResults
     )
 
     $semgrep = Get-Command semgrep -ErrorAction SilentlyContinue
@@ -707,12 +785,15 @@ function Invoke-SemgrepScan {
     )
 
     $code = Invoke-NativeReport -Executable $semgrep.Source -Arguments $args -WorkingDirectory $Context.Root -ReportPath $reportPath -Title $Name -Context $Context
-    $semgrepSummary = Convert-SemgrepJsonToText -JsonPath $jsonPath -TextPath $reportPath -Title $Name
-    if (
-        (-not $semgrepSummary.Valid -or $semgrepSummary.FindingCount -gt 0 -or $semgrepSummary.ErrorCount -gt 0) -and
-        $code -eq 0
-    ) {
+    $semgrepSummary = Convert-SemgrepJsonToText `
+        -JsonPath $jsonPath -TextPath $reportPath -Title $Name -Exceptions $Exceptions `
+        -SanitizeSecretResults:$SanitizeSecretResults
+    if (-not $semgrepSummary.Valid) {
+        $code = 2
+    } elseif ($semgrepSummary.ErrorCount -gt 0) {
         $code = 1
+    } elseif ($code -in @(0, 1)) {
+        $code = if ($semgrepSummary.FindingCount -gt 0) { 1 } else { 0 }
     }
 
     return New-CheckResult -Name $Name -Report $reportPath -ExitCode $code
@@ -1420,14 +1501,21 @@ function Resolve-GitleaksExecutable {
 function Resolve-TruffleHogExecutable {
     param([Parameter(Mandatory)]$Context)
 
-    return Resolve-GitHubReleaseArchiveTool `
-        -Context $Context `
-        -ToolName "trufflehog" `
-        -Repository "trufflesecurity/trufflehog" `
-        -ArchiveExtension ".tar.gz" `
-        -WindowsX64Suffix "windows_amd64" `
-        -WindowsArm64Suffix "windows_arm64" `
-        -ExecutableName "trufflehog.exe"
+    if (-not [string]::IsNullOrWhiteSpace($env:ANDROID_CHECK_TRUFFLEHOG_EXECUTABLE)) {
+        if (-not (Test-Path -LiteralPath $env:ANDROID_CHECK_TRUFFLEHOG_EXECUTABLE -PathType Leaf)) {
+            throw "ANDROID_CHECK_TRUFFLEHOG_EXECUTABLE ei osoita tiedostoon."
+        }
+        return (Resolve-Path -LiteralPath $env:ANDROID_CHECK_TRUFFLEHOG_EXECUTABLE).Path
+    }
+    $pathTool = Get-Command trufflehog -ErrorAction SilentlyContinue
+    if ($null -ne $pathTool) {
+        return $pathTool.Source
+    }
+    $cachedTool = Join-Path (Get-AndroidCheckToolDirectory -Context $Context -ToolName "trufflehog") "trufflehog.exe"
+    if (Test-Path -LiteralPath $cachedTool -PathType Leaf) {
+        return $cachedTool
+    }
+    throw "Lukittua TruffleHog 3.96.0 -asennusta ei löytynyt."
 }
 
 function Resolve-PmdExecutable {
@@ -1498,28 +1586,7 @@ function Resolve-PmdExecutable {
 }
 
 function Get-SecretScanExcludePatterns {
-    return @(
-        "(^|[\\/])\.git([\\/]|$)",
-        "(^|[\\/])\.gradle([\\/]|$)",
-        "(^|[\\/])\.idea([\\/]|$)",
-        "(^|[\\/])\.scannerwork([\\/]|$)",
-        "(^|[\\/])\.sonar([\\/]|$)",
-        "(^|[\\/])\.vs([\\/]|$)",
-        "(^|[\\/])\.deepsec[\\/]node_modules([\\/]|$)",
-        "(^|[\\/])caches([\\/]|$)",
-        "(^|[\\/])jdks([\\/]|$)",
-        "(^|[\\/])build([\\/]|$)",
-        "(^|[\\/])app[\\/]build([\\/]|$)",
-        "(^|[\\/])baselineprofile[\\/]build([\\/]|$)",
-        "(^|[\\/])reports([\\/]|$)",
-        "(^|[\\/])captures([\\/]|$)",
-        "(^|[\\/])debug\.credentials\.properties$",
-        "(^|[\\/])app[\\/]google-services\.json$",
-        "(^|[\\/])\.externalNativeBuild([\\/]|$)",
-        "(^|[\\/])\.cxx([\\/]|$)",
-        "(^|[\\/])node_modules([\\/]|$)",
-        "(^|[\\/])androidx([\\/]|$)"
-    )
+    return @(Get-SafeSecretScanExcludePatterns)
 }
 
 function New-SecretScanSupportFiles {
@@ -1570,8 +1637,60 @@ function New-SecretScanSupportFiles {
     }
 }
 
-function Invoke-GitleaksScan {
+function Get-SecretScanExceptions {
     param([Parameter(Mandatory)]$Context)
+
+    $exceptionPath = Join-Path $Context.Root "config\check-exceptions.json"
+    if (-not (Test-Path -LiteralPath $exceptionPath -PathType Leaf)) {
+        return [pscustomobject][ordered]@{
+            schemaVersion = 1
+            exceptions = @()
+        }
+    }
+    return Import-ProjectCheckExceptions -Path $exceptionPath
+}
+
+function Get-GitleaksSecretSummary {
+    param(
+        [Parameter(Mandatory)][string]$JsonPath,
+        [Parameter(Mandatory)]$Exceptions
+    )
+
+    if (-not (Test-Path -LiteralPath $JsonPath -PathType Leaf)) {
+        return New-JsonScanSummary -Valid $false -FindingCount 0 -ErrorCount 1
+    }
+    try {
+        $records = @(Get-Content -Raw -Encoding utf8 -LiteralPath $JsonPath | ConvertFrom-Json)
+        $normalizedFindings = @(
+            foreach ($record in $records) {
+                [pscustomobject][ordered]@{
+                    tool = "secret-scan"
+                    ruleId = [string]$record.RuleID
+                    path = ([string]$record.File).Replace("\", "/")
+                    key = if ($null -ne $record.PSObject.Properties["Key"]) { [string]$record.Key } else { "" }
+                    kind = if ($null -ne $record.PSObject.Properties["Kind"]) { [string]$record.Kind } else { [string]$record.RuleID }
+                    line = if ($null -ne $record.PSObject.Properties["StartLine"]) { [int]$record.StartLine } else { 0 }
+                }
+            }
+        )
+        $filteredFindings = Select-ActiveSecretFindings -Findings $normalizedFindings -Exceptions $Exceptions
+        return New-JsonScanSummary `
+            -Valid $true `
+            -FindingCount $filteredFindings.activeCount `
+            -ErrorCount 0 `
+            -AllowedCount $filteredFindings.allowedCount `
+            -Findings @($filteredFindings.active)
+    }
+    catch {
+        return New-JsonScanSummary -Valid $false -FindingCount 0 -ErrorCount 1
+    }
+}
+
+function Invoke-GitleaksScan {
+    param(
+        [Parameter(Mandatory)]$Context,
+        [Parameter(Mandatory)]$Exceptions
+    )
 
     try {
         $tool = Resolve-GitleaksExecutable -Context $Context
@@ -1594,63 +1713,276 @@ function Invoke-GitleaksScan {
         "--report-path", $jsonPath
     )
     $code = Invoke-NativeReport -Executable $tool -Arguments $args -WorkingDirectory $Context.Root -ReportPath $reportPath -Title "gitleaks" -Context $Context
-    Add-Content -LiteralPath $reportPath -Encoding utf8 -Value "JSON: $jsonPath"
+    $summary = Get-GitleaksSecretSummary -JsonPath $jsonPath -Exceptions $Exceptions
+    if (-not $summary.Valid) {
+        $code = 2
+    } elseif ($code -in @(0, 1)) {
+        $code = if ($summary.FindingCount -gt 0) { 1 } else { 0 }
+    }
+    if ($summary.Valid) {
+        ConvertTo-Json -InputObject @($summary.Findings) -Depth 20 |
+            Set-Content -LiteralPath $jsonPath -Encoding utf8
+    }
+    Add-Content -LiteralPath $reportPath -Encoding utf8 -Value @(
+        "Active findings: $($summary.FindingCount)"
+        "Allowed findings: $($summary.AllowedCount)"
+        "JSON: $jsonPath"
+    )
     return New-CheckResult -Name "gitleaks" -Report $reportPath -ExitCode $code
 }
 
+function Resolve-GitCommitRange {
+    param(
+        [Parameter(Mandatory)][string]$Root,
+        [Parameter(Mandatory)][string]$CommitRange
+    )
+
+    $rangeParts = @($CommitRange -split '\.\.')
+    if (
+        $rangeParts.Count -ne 2 -or
+        $CommitRange.Contains("...") -or
+        [string]::IsNullOrWhiteSpace($rangeParts[0]) -or
+        [string]::IsNullOrWhiteSpace($rangeParts[1])
+    ) {
+        throw "COMMIT_RANGE_INVALID"
+    }
+
+    $gitCommand = Get-Command git.exe -CommandType Application -ErrorAction SilentlyContinue
+    if ($null -eq $gitCommand) {
+        throw "GIT_MISSING"
+    }
+
+    $resolvedCommits = [Collections.Generic.List[string]]::new()
+    foreach ($reference in $rangeParts) {
+        $result = Invoke-ControlledProcess `
+            -FilePath $gitCommand.Source `
+            -Arguments @(
+                "-C"
+                $Root
+                "rev-parse"
+                "--verify"
+                "--end-of-options"
+                "$($reference.Trim())^{commit}"
+            ) `
+            -WorkingDirectory $Root `
+            -Timeout (Get-ProjectCheckTimeout -CheckType Resolver)
+        if ($result.exitCode -ne 0 -or $result.timedOut -or $result.cancelled) {
+            throw "COMMIT_RANGE_REF_INVALID"
+        }
+
+        $commit = $result.stdout.Trim()
+        if ($commit -notmatch '\A[0-9a-fA-F]{40,64}\z') {
+            throw "COMMIT_RANGE_REF_INVALID"
+        }
+        $resolvedCommits.Add($commit.ToLowerInvariant())
+    }
+
+    return [pscustomobject][ordered]@{
+        start = $resolvedCommits[0]
+        end = $resolvedCommits[1]
+    }
+}
+
 function Invoke-TruffleHogScan {
-    param([Parameter(Mandatory)]$Context)
+    param(
+        [Parameter(Mandatory)]$Context,
+        [Parameter(Mandatory)]$Exceptions,
+        [switch]$History,
+        [AllowNull()][AllowEmptyString()][string]$CommitRange
+    )
 
     try {
         $tool = Resolve-TruffleHogExecutable -Context $Context
     }
     catch {
-        return New-SkipResult -Context $Context -Name "trufflehog" -ReportName "trufflehog.txt" -Reason "trufflehogia ei voitu asentaa: $($_.Exception.Message)" -InstallCommand "Lataa uusin trufflehog_windows_*.tar.gz osoitteesta https://github.com/trufflesecurity/trufflehog/releases ja lisaa se PATHiin."
+        $reportPath = Join-Path $Context.ReportsDir "trufflehog.txt"
+        Ensure-ReportsDir -Context $Context
+        Set-Content -LiteralPath $reportPath -Encoding utf8 -Value @(
+            "TruffleHog"
+            "State: ERROR"
+            "Reason: TOOL_MISSING"
+            "Summary: Lukittua TruffleHog-asennusta ei löytynyt."
+        )
+        Write-Host "trufflehog: ERROR/2 TOOL_MISSING - lukittua asennusta ei löytynyt."
+        return New-CheckResult -Name "trufflehog" -Report $reportPath -ExitCode 2
     }
 
-    $reportPath = Join-Path $Context.ReportsDir "trufflehog.txt"
-    $jsonPath = Join-Path $Context.ReportsDir "trufflehog.jsonl"
-    $supportFiles = New-SecretScanSupportFiles -Context $Context
-    $args = @(
-        "filesystem",
-        "--json",
-        "--no-update",
-        "--no-color",
-        "--force-skip-binaries",
-        "--force-skip-archives",
-        "--exclude-paths", $supportFiles.TruffleHogExcludePaths,
-        "."
-    )
-    Ensure-ReportsDir -Context $Context
-    Write-ReportHeader -Path $reportPath -Title "trufflehog" -Context $Context -CommandText (Join-CommandText -Executable $tool -Arguments $args)
-
-    Push-Location -LiteralPath $Context.Root
+    $lockPath = Join-Path $PSScriptRoot "..\config\tools.lock.json"
     try {
-        & $tool @args *>&1 |
-            Tee-Object -FilePath $jsonPath |
-            Tee-Object -FilePath $reportPath -Append |
-            Out-Host
-        $code = if ($null -ne $global:LASTEXITCODE) { [int]$global:LASTEXITCODE } else { 0 }
+        $toolLock = Import-ProjectCheckToolLock -Path $lockPath
+        $lockedTool = @($toolLock.artifacts | Where-Object id -eq "trufflehog")
+        if ($lockedTool.Count -ne 1) {
+            throw "TruffleHog lock entry is missing."
+        }
+        $isCommandScript = [IO.Path]::GetExtension($tool) -in @(".cmd", ".bat")
+        $isPowerShellScript = [IO.Path]::GetExtension($tool) -eq ".ps1"
+        $versionCommand = if ($isPowerShellScript) {
+            @((Join-Path $PSHOME "pwsh.exe"), "-NoProfile", "-File", $tool, "--version")
+        } elseif ($isCommandScript) {
+            @($env:ComSpec, "/d", "/s", "/c", ('"{0}" --version' -f $tool))
+        } else {
+            @($tool, "--version")
+        }
+        $versionArtifact = [pscustomobject][ordered]@{
+            id = [string]$lockedTool[0].id
+            version = [string]$lockedTool[0].version
+            sourceUrl = [string]$lockedTool[0].sourceUrl
+            artifactName = [string]$lockedTool[0].artifactName
+            sha256 = [string]$lockedTool[0].sha256
+            os = @($lockedTool[0].os)
+            architectures = @($lockedTool[0].architectures)
+            versionCommand = $versionCommand
+        }
+        $versionResult = Test-LockedPathToolVersion -Artifact $versionArtifact
     }
     catch {
-        Add-Content -LiteralPath $reportPath -Encoding utf8 -Value $_.Exception.Message
-        $code = 1
-    }
-    finally {
-        Pop-Location
+        $reasonCode = if ($_.Exception.Data["reasonCode"]) {
+            [string]$_.Exception.Data["reasonCode"]
+        } elseif ($_.Exception.Message -match "TOOL_VERSION_MISMATCH") {
+            "TOOL_VERSION_MISMATCH"
+        } else {
+            "TOOL_MISSING"
+        }
+        $reportPath = Join-Path $Context.ReportsDir "trufflehog.txt"
+        Ensure-ReportsDir -Context $Context
+        Set-Content -LiteralPath $reportPath -Encoding utf8 -Value @(
+            "TruffleHog"
+            "State: ERROR"
+            "Reason: $reasonCode"
+            "Summary: TruffleHog-version validointi epäonnistui."
+        )
+        $safeErrorPrefix = ($_.Exception.Message -split ":", 2)[0]
+        Write-Host "trufflehog: ERROR/2 $reasonCode - version validointi epäonnistui ($($_.Exception.GetType().Name)/$safeErrorPrefix)."
+        return New-CheckResult -Name "trufflehog" -Report $reportPath -ExitCode 2
     }
 
-    Add-Content -LiteralPath $reportPath -Encoding utf8 -Value "JSONL: $jsonPath"
-    return New-CheckResult -Name "trufflehog" -Report $reportPath -ExitCode $code
+    $resolvedCommitRange = $null
+    if ($History) {
+        try {
+            $resolvedCommitRange = Resolve-GitCommitRange -Root $Context.Root -CommitRange $CommitRange
+        }
+        catch {
+            $reportPath = Join-Path $Context.ReportsDir "trufflehog.txt"
+            Ensure-ReportsDir -Context $Context
+            Set-Content -LiteralPath $reportPath -Encoding utf8 -Value @(
+                "TruffleHog $($versionResult.toolVersion)"
+                "State: ERROR"
+                "Reason: COMMIT_RANGE_INVALID"
+                "Summary: Commit-alueen molempia viitteitä ei voitu validoida commit-objekteiksi."
+            )
+            Write-Host "trufflehog: ERROR/2 COMMIT_RANGE_INVALID - commit-alueen validointi epäonnistui."
+            return New-CheckResult -Name "trufflehog" -Report $reportPath -ExitCode 2
+        }
+    }
+
+    $supportFiles = New-SecretScanSupportFiles -Context $Context
+    $args = if ($History) {
+        @(
+            "git"
+            "file://$($Context.Root.Replace('\', '/'))"
+            "--since-commit"
+            $resolvedCommitRange.start
+            "--branch"
+            $resolvedCommitRange.end
+        )
+    } else {
+        @("filesystem", ".")
+    }
+    $args += @(
+        "--json"
+        "--no-update"
+        "--no-color"
+        "--force-skip-binaries"
+        "--force-skip-archives"
+        "--exclude-paths", $supportFiles.TruffleHogExcludePaths
+        "--fail"
+    )
+    $runId = "trufflehog-$([guid]::NewGuid().ToString('N'))"
+    $stagingRoot = Join-Path $Context.ReportsDir ".staging\$runId"
+    $scanExecutable = if ($isPowerShellScript) {
+        Join-Path $PSHOME "pwsh.exe"
+    } elseif ($isCommandScript) {
+        $env:ComSpec
+    } else {
+        $tool
+    }
+    $scanArguments = if ($isPowerShellScript) {
+        @("-NoProfile", "-File", $tool) + $args
+    } elseif ($isCommandScript) {
+        @("/d", "/s", "/c", (Join-CommandText -Executable $tool -Arguments $args))
+    } else {
+        $args
+    }
+    $result = Invoke-SafeTruffleHogScan `
+        -ProjectRoot $Context.Root `
+        -StagingRoot $stagingRoot `
+        -RunId $runId `
+        -Executable $scanExecutable `
+        -Arguments $scanArguments `
+        -Exceptions $Exceptions `
+        -ToolVersion $versionResult.toolVersion
+    Ensure-ReportsDir -Context $Context
+    $reportPath = Join-Path $Context.ReportsDir "trufflehog.txt"
+    $jsonPath = Join-Path $Context.ReportsDir "trufflehog.jsonl"
+    if (Test-Path -LiteralPath (Join-Path $stagingRoot "trufflehog.txt")) {
+        Copy-Item -LiteralPath (Join-Path $stagingRoot "trufflehog.txt") -Destination $reportPath -Force
+        Copy-Item -LiteralPath (Join-Path $stagingRoot "trufflehog.jsonl") -Destination $jsonPath -Force
+        Add-Content -LiteralPath $reportPath -Encoding utf8 -Value (
+            if ($History) {
+                @(
+                    "Scope: git-history"
+                    "Commit range: $($resolvedCommitRange.start)..$($resolvedCommitRange.end)"
+                )
+            } else {
+                "Scope: worktree"
+            }
+        )
+    } else {
+        Set-Content -LiteralPath $reportPath -Encoding utf8 -Value @(
+            "TruffleHog $($versionResult.toolVersion)"
+            "State: $($result.state)"
+            "Reason: $($result.reasonCode)"
+            "Summary: $($result.summary)"
+        )
+    }
+    return New-CheckResult -Name "trufflehog" -Report $reportPath -ExitCode $result.exitCode
 }
 
 function Invoke-SecretScanCommand {
-    param([Parameter(Mandatory)]$Context)
+    param(
+        [Parameter(Mandatory)]$Context,
+        [switch]$History,
+        [AllowNull()][AllowEmptyString()][string]$CommitRange
+    )
 
+    try {
+        $exceptions = Get-SecretScanExceptions -Context $Context
+    }
+    catch {
+        Ensure-ReportsDir -Context $Context
+        $reportPath = Join-Path $Context.ReportsDir "secret-scan-exceptions.txt"
+        Set-Content -LiteralPath $reportPath -Encoding utf8 -Value @(
+            "Secret scan exceptions"
+            "State: ERROR"
+            "Reason: CONFIG_INVALID"
+            "Summary: Salaisuustarkastuksen poikkeusrekisteri ei ole validi."
+        )
+        return @(
+            New-CheckResult -Name "secret-scan exceptions" -Report $reportPath -ExitCode 2
+        )
+    }
+
+    if ($History) {
+        return @(
+            Invoke-TruffleHogScan -Context $Context -Exceptions $exceptions -History -CommitRange $CommitRange
+        )
+    }
     return @(
-        Invoke-GitleaksScan -Context $Context
-        Invoke-TruffleHogScan -Context $Context
-        Invoke-SemgrepScan -Context $Context -Name "semgrep secrets" -ConfigArgs @("p/secrets") -ReportName "semgrep-secrets.txt" -JsonReportName "semgrep-secrets.json"
+        Invoke-GitleaksScan -Context $Context -Exceptions $exceptions
+        Invoke-TruffleHogScan -Context $Context -Exceptions $exceptions
+        Invoke-SemgrepScan -Context $Context -Name "semgrep secrets" -ConfigArgs @("p/secrets") `
+            -ReportName "semgrep-secrets.txt" -JsonReportName "semgrep-secrets.json" `
+            -Exceptions $exceptions -SanitizeSecretResults
     )
 }
 
@@ -1736,47 +2068,54 @@ function Invoke-MobSfScanCommand {
 function Invoke-DeepSecCommand {
     param(
         [Parameter(Mandatory)]$Context,
-        [switch]$Full,
-        [switch]$Scan,
-        [switch]$Report,
-        [switch]$ReportCustom,
-        [switch]$Revalidate
+        [switch]$AllowExternalAI,
+        [AllowNull()][AllowEmptyString()][string]$Provider
     )
 
-    $pnpm = Get-Command pnpm -ErrorAction SilentlyContinue
-    if ($null -eq $pnpm) {
-        return New-SkipResult -Context $Context -Name "deepsec" -ReportName "deepsec.txt" -Reason "pnpm ei ole PATHissa." -InstallCommand "corepack enable pnpm"
-    }
-
-    $deepSecRoot = Join-Path $Context.Root ".deepsec"
-    $deepSecPackage = Join-Path $deepSecRoot "package.json"
-    if (-not (Test-Path -LiteralPath $deepSecPackage)) {
-        return New-SkipResult -Context $Context -Name "deepsec" -ReportName "deepsec.txt" -Reason ".deepsec/package.json puuttuu." -InstallCommand "pnpm install --dir .deepsec"
-    }
-
-    $scriptName = if ($Revalidate) {
-        "deepsec:revalidate"
-    } elseif ($Scan) {
-        "deepsec:scan"
-    } elseif ($Report -or $Full) {
-        "deepsec:report"
-    } elseif ($ReportCustom) {
-        "deepsec:report:custom"
+    $hasExecutableOverride = -not [string]::IsNullOrWhiteSpace($env:ANDROID_CHECK_DEEPSEC_EXECUTABLE)
+    $executable = if ($hasExecutableOverride) {
+        $env:ANDROID_CHECK_DEEPSEC_EXECUTABLE
     } else {
-        "deepsec:report:custom"
+        $pnpm = Get-Command pnpm -ErrorAction SilentlyContinue
+        if ($null -eq $pnpm) { "pnpm" } else { $pnpm.Source }
     }
-
+    $arguments = if ($hasExecutableOverride) {
+        @()
+    } else {
+        @("--dir", (Join-Path $Context.Root ".deepsec"), "deepsec:scan", "--")
+    }
+    if ([IO.Path]::GetExtension($executable) -eq ".ps1") {
+        $arguments = @("-NoProfile", "-File", $executable) + $arguments
+        $executable = Join-Path $PSHOME "pwsh.exe"
+    }
+    $runId = "deepsec-$([guid]::NewGuid().ToString('N'))"
+    $stagingRoot = Join-Path $Context.ReportsDir ".staging\$runId"
+    $result = Invoke-SafeDeepSecCheck `
+        -ProjectRoot $Context.Root `
+        -StagingRoot $stagingRoot `
+        -RunId $runId `
+        -Manifest (Get-DeepSecManifestPolicy -Context $Context) `
+        -AllowExternalAI:$AllowExternalAI `
+        -Provider $Provider `
+        -Executable $executable `
+        -Arguments $arguments `
+        -ToolVersion "2.2.9"
+    Ensure-ReportsDir -Context $Context
     $reportPath = Join-Path $Context.ReportsDir "deepsec.txt"
-    $args = @($scriptName)
-    $code = Invoke-NativeReport -Executable $pnpm.Source -Arguments $args -WorkingDirectory $deepSecRoot -ReportPath $reportPath -Title "deepsec" -Context $Context
-    if ($code -eq 0 -and (Get-Content -Raw -LiteralPath $reportPath) -match "No files to process") {
-        Add-Content -LiteralPath $reportPath -Encoding utf8 -Value @(
-            ""
-            "INFO: DeepSec reused existing analyses; zero new analyses does not mean that the scan produced zero candidates."
-            "Use ds -Revalidate when existing verdicts must be checked against the current source."
-        )
+    $lines = @(
+        "DeepSec 2.2.9"
+        "State: $($result.state)"
+        "Reason: $($result.reasonCode)"
+        "Summary: $($result.summary)"
+        "Provider: $(Get-SafeDeepSecProviderLabel -Provider $Provider)"
+        "Cost warning: External AI usage may incur provider cost."
+    )
+    Set-Content -LiteralPath $reportPath -Encoding utf8 -Value $lines
+    Write-Host ("deepsec: {0}/{1} {2} - {3}" -f $result.state, $result.exitCode, $result.reasonCode, $result.summary)
+    if (Test-Path -LiteralPath (Join-Path $stagingRoot "deepsec.json")) {
+        Copy-Item -LiteralPath (Join-Path $stagingRoot "deepsec.json") -Destination (Join-Path $Context.ReportsDir "deepsec.json") -Force
     }
-    return New-CheckResult -Name "deepsec" -Report $reportPath -ExitCode $code
+    return New-CheckResult -Name "deepsec" -Report $reportPath -ExitCode $result.exitCode
 }
 
 function Invoke-AndroidCheckCommand {
@@ -1785,7 +2124,6 @@ function Invoke-AndroidCheckCommand {
     return @(
         Invoke-ProjectSemgrep -Context $Context
         Invoke-MobSfScanCommand -Context $Context
-        Invoke-DeepSecCommand -Context $Context -ReportCustom
     )
 }
 
@@ -2325,7 +2663,12 @@ function Get-CheckPlan {
         [switch]$Full,
         [switch]$WithoutDeps,
         [switch]$InitVerification,
-        [switch]$EnsureConfig
+        [switch]$EnsureConfig,
+        [switch]$AllowExternalAI,
+        [AllowNull()][AllowEmptyString()][string]$Provider,
+        [switch]$History,
+        [AllowNull()][AllowEmptyString()][string]$CommitRange,
+        $Context
     )
 
     switch ($Command) {
@@ -2333,17 +2676,47 @@ function Get-CheckPlan {
             return @("lint-check", "  - ktlint: reports/ktlint.txt", "  - detekt: reports/detekt.txt", "  - android lint: reports/lint.txt")
         }
         "android-check" {
-            return @("android-check", "  - project semgrep: reports/security-android-semgrep.txt", "  - mobsfscan: reports/mobsfscan.txt", "  - deepsec custom report: reports/deepsec.txt")
+            return @("android-check", "  - project semgrep: reports/security-android-semgrep.txt", "  - mobsfscan: reports/mobsfscan.txt")
         }
         "dependency-check" {
             $verification = if ($InitVerification) { "gradle verification init" } else { "gradle dependency verification" }
             return @("dependency-check", "  - ${verification}: reports/dependency-verification.txt", "  - osv-scanner: reports/osv.txt (uses gradle/osv-scanner.toml when present)", "  - owasp dependency-check: reports/security-deps.txt")
         }
         "secret-scan" {
-            return @("secret-scan", "  - gitleaks: reports/gitleaks.txt", "  - trufflehog: reports/trufflehog.txt", "  - semgrep secrets: reports/semgrep-secrets.txt")
+            $scopePlan = Get-SecretScanPlan -History:$History -CommitRange $CommitRange
+            $lines = @(
+                "secret-scan"
+                "  - scope: $($scopePlan.scope)"
+                "  - gitleaks: reports/gitleaks.txt"
+                "  - trufflehog: reports/trufflehog.txt"
+                "  - semgrep secrets: reports/semgrep-secrets.txt"
+            )
+            if ($scopePlan.history) {
+                $lines += "  - commit range: $($scopePlan.commitRange)"
+            }
+            return $lines
         }
         "deep-sec" {
-            return @("deep-sec", "  - pnpm deepsec:report:custom by default", "  - -Full uses deepsec:report", "  - -Scan uses deepsec:scan", "  - -Revalidate uses deepsec:revalidate")
+            $manifest = Get-DeepSecManifestPolicy -Context $Context
+            $plan = Invoke-SafeDeepSecCheck `
+                -ProjectRoot $Context.Root `
+                -RunId "plan-only" `
+                -Manifest $manifest `
+                -AllowExternalAI:$AllowExternalAI `
+                -Provider $Provider `
+                -PlanOnly `
+                -Executable (Get-Command pwsh.exe).Source `
+                -ToolVersion "2.2.9"
+            return @(
+                "deep-sec"
+                "  - AllowExternalAI: $($plan.allowExternalAI)"
+                "  - Provider: $($plan.provider)"
+                "  - source scopes: $($plan.sourceScopes -join ', ')"
+                "  - file types: $($plan.fileTypes -join ', ')"
+                "  - excludes: $($plan.excludes -join ', ')"
+                "  - external connection: $($plan.externalConnection)"
+                "  - cost warning: $($plan.costWarning)"
+            )
         }
         "mobsf-scan" {
             return @("mobsf-scan", "  - mobsfscan --json --type android: reports/mobsfscan.txt")
@@ -2381,10 +2754,25 @@ function Get-CheckPlan {
             $lines += "  - secret-scan: ss"
             $lines += "  - semgrep kotlin light: reports/semgrep-kotlin.txt"
             if ($Full) {
-                $lines += "  - android-check: ac"
+                $lines += "  - project semgrep"
+                $lines += "  - mobsfscan"
             }
             return $lines
         }
+    }
+}
+
+function Get-DeepSecManifestPolicy {
+    param([Parameter(Mandatory)]$Context)
+
+    return [pscustomobject][ordered]@{
+        sourceScopes = @(
+            $Context.Config.ApplicationModules |
+                ForEach-Object { "$($_.RelativePath.Replace('\', '/'))/src/main" } |
+                Sort-Object -Unique
+        )
+        fileTypes = @(".kt", ".kts", ".java", ".xml")
+        excludes = @("**/build/**", "**/generated/**", "**/.gradle/**", "**/reports/**")
     }
 }
 
@@ -2433,14 +2821,85 @@ function Write-CheckSummary {
     $global:AndroidProjectCheckLastExitCode = $exitCode
 }
 
+function Write-AndroidManifestPlan {
+    param([Parameter(Mandatory)]$Plan)
+
+    if ([string]$Plan.state -eq "ERROR") {
+        Write-Output "State: ERROR"
+        Write-Output "Reason: $($Plan.reasonCode)"
+        Write-Output "Summary: $($Plan.summary)"
+        return
+    }
+
+    Write-Output "Project: $($Plan.projectId)"
+    Write-Output "Root: $($Plan.projectRoot)"
+    Write-Output "Phase: $($Plan.phase)"
+    Write-Output "Modules: $(@($Plan.modulePaths) -join ', ')"
+    Write-Output "Included builds: $(@($Plan.includedBuilds) -join ', ')"
+    Write-Output "Tasks:"
+    foreach ($task in @($Plan.tasks)) {
+        $projectPrefix = if ([string]$task.gradleProjectPath -eq ".") { "" } else { "-p $($task.gradleProjectPath) " }
+        Write-Output "  $projectPrefix$($task.path) [$($task.availability)]"
+    }
+    $capabilities = @($Plan.capabilityDiscoveryRequired)
+    Write-Output "Capability discovery: $(if ($capabilities.Count -eq 0) { 'not required' } else { $capabilities -join ', ' })"
+    Write-Output "Tools: $(@($Plan.tools) -join ', ')"
+    Write-Output "External connections: $(@($Plan.externalServices) -join ', ')"
+    Write-Output "Reports: $(@($Plan.reportPaths) -join ', ')"
+    Write-Output "Timeout: $($Plan.timeout)"
+}
+
+function Invoke-ManifestBackedAndroidCommand {
+    param(
+        [Parameter(Mandatory)][ValidateSet("build", "test")][string]$Phase,
+        [Parameter(Mandatory)][string]$Root,
+        [string]$ProjectId,
+        [switch]$ResolveOnly,
+        [switch]$PlanOnly,
+        [switch]$ListOnly
+    )
+
+    $executionContext = New-AndroidCheckExecutionContext
+    if ($ResolveOnly) {
+        $project = Resolve-AndroidCheckProject -ProjectRoot $Root -ExpectedProjectId $ProjectId
+        $global:AndroidProjectCheckLastExitCode = [int]$project.exitCode
+        if ([string]$project.state -eq "ERROR") {
+            Write-Output "ERROR/2: CONFIG_INVALID"
+        } else {
+            Write-Output $project.root
+        }
+        return
+    }
+
+    if ($PlanOnly -or $ListOnly) {
+        $plan = Get-AndroidManifestPhasePlan `
+            -ProjectRoot $Root `
+            -Phase $Phase `
+            -ExecutionContext $executionContext `
+            -ExpectedProjectId $ProjectId
+        $global:AndroidProjectCheckLastExitCode = [int]$plan.exitCode
+        Write-AndroidManifestPlan -Plan $plan
+        return
+    }
+
+    $result = Invoke-AndroidManifestPhase `
+        -ProjectRoot $Root `
+        -Phase $Phase `
+        -ExecutionContext $executionContext `
+        -ExpectedProjectId $ProjectId
+    $global:AndroidProjectCheckLastExitCode = [int]$result.exitCode
+    Write-Output $result
+}
+
 function Invoke-AndroidProjectCheck {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)]
-        [ValidateSet("lint-check", "android-check", "dependency-check", "secret-scan", "deep-sec", "mobsf-scan", "osv-scan", "codeql-check", "dependabot-check", "pmd-check", "compose-stability", "compose-rules", "google-android-security", "security-check", "sentry")]
+        [ValidateSet("lint-check", "android-check", "dependency-check", "secret-scan", "deep-sec", "mobsf-scan", "osv-scan", "codeql-check", "dependabot-check", "pmd-check", "compose-stability", "compose-rules", "google-android-security", "security-check", "sentry", "build-check", "test-check")]
         [string]$Command,
 
         [string]$Root = (Get-Location).Path,
+        [AllowNull()][AllowEmptyString()][string]$ProjectId,
         [switch]$ResolveOnly,
         [switch]$PlanOnly,
         [Alias("List")]
@@ -2452,11 +2911,27 @@ function Invoke-AndroidProjectCheck {
         [switch]$Scan,
         [switch]$Report,
         [switch]$ReportCustom,
-        [switch]$Revalidate
+        [switch]$Revalidate,
+        [switch]$AllowExternalAI,
+        [AllowNull()][AllowEmptyString()][string]$Provider,
+        [switch]$History,
+        [AllowNull()][AllowEmptyString()][string]$CommitRange
     )
 
     Initialize-AndroidCheckEnvironment
     $global:AndroidProjectCheckLastExitCode = 0
+
+    if ($Command -in @("build-check", "test-check")) {
+        Invoke-ManifestBackedAndroidCommand `
+            -Phase $(if ($Command -eq "build-check") { "build" } else { "test" }) `
+            -Root $Root `
+            -ProjectId $ProjectId `
+            -ResolveOnly:$ResolveOnly `
+            -PlanOnly:$PlanOnly `
+            -ListOnly:$ListOnly
+        return
+    }
+
     $context = New-AndroidCheckContext -Root $Root
 
     if ($ResolveOnly) {
@@ -2465,7 +2940,9 @@ function Invoke-AndroidProjectCheck {
     }
 
     if ($PlanOnly -or $ListOnly) {
-        Get-CheckPlan -Command $Command -Full:$Full -WithoutDeps:$WithoutDeps -InitVerification:$InitVerification -EnsureConfig:$EnsureConfig |
+        Get-CheckPlan -Command $Command -Full:$Full -WithoutDeps:$WithoutDeps -InitVerification:$InitVerification `
+            -EnsureConfig:$EnsureConfig -AllowExternalAI:$AllowExternalAI -Provider $Provider `
+            -History:$History -CommitRange $CommitRange -Context $context |
             ForEach-Object { Write-Output $_ }
         return
     }
@@ -2482,10 +2959,10 @@ function Invoke-AndroidProjectCheck {
             $results += Invoke-DependencyCheckCommand -Context $context -InitVerification:$InitVerification
         }
         "secret-scan" {
-            $results += Invoke-SecretScanCommand -Context $context
+            $results += Invoke-SecretScanCommand -Context $context -History:$History -CommitRange $CommitRange
         }
         "deep-sec" {
-            $results += Invoke-DeepSecCommand -Context $context -Full:$Full -Scan:$Scan -Report:$Report -ReportCustom:$ReportCustom -Revalidate:$Revalidate
+            $results += Invoke-DeepSecCommand -Context $context -AllowExternalAI:$AllowExternalAI -Provider $Provider
         }
         "mobsf-scan" {
             $results += Invoke-MobSfScanCommand -Context $context

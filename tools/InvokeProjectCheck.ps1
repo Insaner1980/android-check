@@ -6,6 +6,7 @@ param(
     [string]$ProjectCheckCommand,
 
     [string]$Root = (Get-Location).Path,
+    [AllowNull()][AllowEmptyString()][string]$ProjectId,
     [switch]$ResolveOnly,
     [switch]$PlanOnly,
     [Alias("List")]
@@ -17,7 +18,11 @@ param(
     [switch]$Scan,
     [switch]$Report,
     [switch]$ReportCustom,
-    [switch]$Revalidate
+    [switch]$Revalidate,
+    [switch]$AllowExternalAI,
+    [AllowNull()][AllowEmptyString()][string]$Provider,
+    [switch]$History,
+    [AllowNull()][AllowEmptyString()][string]$CommitRange
 )
 
 $modulePath = Join-Path $PSScriptRoot "AndroidProjectChecks.psm1"
