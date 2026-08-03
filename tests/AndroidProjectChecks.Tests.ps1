@@ -15,7 +15,7 @@ $manifestProjectRoots = @(
     "C:\Dev\Duplicates-Android",
     "C:\Dev\KnitTools",
     "C:\Dev\Numeris_Android",
-    "C:\Dev\Phonecheck",
+    "C:\Dev\fonecheck",
     "C:\Dev\runcheck"
 )
 $wrapperProjectRoots = @(
@@ -33,7 +33,7 @@ $codeQlWrapperProjectRoots = @(
     "C:\Dev\KnitTools-fable-ui",
     "C:\Dev\KnitTools",
     "C:\Dev\Numeris_Android",
-    "C:\Dev\Phonecheck",
+    "C:\Dev\fonecheck",
     "C:\Dev\runcheck-ui-uudistus-v2",
     "C:\Dev\runcheck"
 )
@@ -47,7 +47,7 @@ $osvWrapperProjectRoots = @(
     "C:\Dev\KnitTools",
     "C:\Dev\KnitTools-fable-ui",
     "C:\Dev\Numeris_Android",
-    "C:\Dev\Phonecheck",
+    "C:\Dev\fonecheck",
     "C:\Dev\runcheck",
     "C:\Dev\runcheck-ui-uudistus-v2"
 )

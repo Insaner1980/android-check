@@ -1,12 +1,10 @@
-#Requires -Version 5.1
+#Requires -Version 7.0
 
 Set-StrictMode -Version Latest
 
-$script:AndroidCommands = @{
+$script:AndroidCommandMap = [ordered]@{
     lc = 'lint-check'
     sc = 'security-check'
-    bc = 'build-check'
-    tc = 'test-check'
     ac = 'android-check'
     dc = 'dependency-check'
     ss = 'secret-scan'
@@ -20,9 +18,11 @@ $script:AndroidCommands = @{
     cr = 'compose-rules'
     ga = 'google-android-security'
     sentry = 'sentry'
+    bc = 'build-check'
+    tc = 'test-check'
 }
 
-$script:WindowsCommands = @{
+$script:WindowsCommandMap = [ordered]@{
     lc = 'lint'
     sc = 'security'
     bc = 'build'
@@ -33,143 +33,226 @@ $script:WindowsCommands = @{
     db = 'dependabot'
 }
 
-$script:ProjectLocalCommands = @{
+$script:ProjectLocalCommandMap = [ordered]@{
     rs = 'rs'
     rst = 'rst'
 }
 
-function Resolve-ExistingDirectory {
-    param([Parameter(Mandatory)][string]$Path)
+$script:KnownCommands = @(
+    'lc'
+    'sc'
+    'ac'
+    'dc'
+    'ss'
+    'ds'
+    'ms'
+    'os'
+    'ql'
+    'db'
+    'pc'
+    'cs'
+    'cr'
+    'ga'
+    'sentry'
+    'bc'
+    'tc'
+    'rs'
+    'rst'
+)
 
-    $resolved = Resolve-Path -LiteralPath $Path -ErrorAction Stop
-    $directory = $resolved.Path
-    if (Test-Path -LiteralPath $directory -PathType Leaf) {
-        $directory = Split-Path -Parent $directory
-    }
-    return $directory
-}
+function Test-ProjectCheckInstallation {
+    param(
+        [Parameter(Mandatory)][ValidateSet('Android', 'Windows')][string]$ProjectType,
+        [Parameter(Mandatory)][string]$Root
+    )
 
-function Test-AndroidProjectDirectory {
-    param([Parameter(Mandatory)][string]$Path)
-
-    $hasWrapper =
-        (Test-Path -LiteralPath (Join-Path $Path 'gradlew.bat') -PathType Leaf) -or
-        (Test-Path -LiteralPath (Join-Path $Path 'gradlew') -PathType Leaf)
-    $hasSettings =
-        (Test-Path -LiteralPath (Join-Path $Path 'settings.gradle.kts') -PathType Leaf) -or
-        (Test-Path -LiteralPath (Join-Path $Path 'settings.gradle') -PathType Leaf)
-    if (-not ($hasWrapper -and $hasSettings)) {
+    if (-not (Test-Path -LiteralPath $Root -PathType Container)) {
         return $false
     }
 
-    $hasBuildFile =
-        (Test-Path -LiteralPath (Join-Path $Path 'build.gradle.kts') -PathType Leaf) -or
-        (Test-Path -LiteralPath (Join-Path $Path 'build.gradle') -PathType Leaf)
-    if ($hasBuildFile) {
-        return $true
+    $requiredFiles = if ($ProjectType -eq 'Android') {
+        @(
+            'tools\ProjectCheckRouting.psm1'
+            'tools\ProjectCheckCore.psm1'
+            'tools\ProjectCheckManifestEngine.psm1'
+            'tools\ProjectCheckSafety.psm1'
+            'tools\AndroidProjectChecks.psm1'
+            'tools\InvokeProjectCheck.ps1'
+        )
+    }
+    else {
+        @(
+            'tools\WindowsProjectChecks.psm1'
+            'tools\InvokeWindowsProjectCheck.ps1'
+        )
     }
 
-    return $null -ne (
-        Get-ChildItem -LiteralPath $Path -Recurse -File -ErrorAction SilentlyContinue |
-            Where-Object {
-                $_.Name -in @('build.gradle.kts', 'build.gradle') -and
-                $_.FullName -notmatch '([\\/])(\.gradle|\.git|\.kotlin|build|node_modules)([\\/])'
-            } |
-            Select-Object -First 1
-    )
-}
-
-function Test-WindowsProjectDirectory {
-    param([Parameter(Mandatory)][string]$Path)
-
-    return $null -ne (
-        Get-ChildItem -LiteralPath $Path -File -ErrorAction SilentlyContinue |
-            Where-Object { $_.Extension -in @('.sln', '.slnx') } |
-            Select-Object -First 1
-    )
-}
-
-function Resolve-ProjectDirectory {
-    param([Parameter(Mandatory)][string]$Start)
-
-    $directory = Resolve-ExistingDirectory -Path $Start
-    while (-not [string]::IsNullOrWhiteSpace($directory)) {
-        if (Test-AndroidProjectDirectory -Path $directory) {
-            return [pscustomobject]@{
-                ProjectType = 'Android'
-                Root = $directory
-            }
+    foreach ($relativePath in $requiredFiles) {
+        if (-not (Test-Path -LiteralPath (Join-Path $Root $relativePath) -PathType Leaf)) {
+            return $false
         }
-        if (Test-WindowsProjectDirectory -Path $directory) {
-            return [pscustomobject]@{
-                ProjectType = 'Windows'
-                Root = $directory
-            }
-        }
-
-        $parent = Split-Path -Parent $directory
-        if ([string]::IsNullOrWhiteSpace($parent) -or $parent -eq $directory) {
-            break
-        }
-        $directory = $parent
     }
-
-    return $null
+    return $true
 }
 
 function Resolve-ProjectCheckInstallation {
     [CmdletBinding()]
     param(
-        [Parameter(Mandatory)]
-        [ValidateSet('Android', 'Windows')]
-        [string]$ProjectType,
-        [string]$ConfiguredRoot
+        [Parameter(Mandatory)][ValidateSet('Android', 'Windows')][string]$ProjectType,
+        [string]$ConfiguredRoot,
+        [string]$WindowsCheckRoot = $env:WINDOWS_CHECK_ROOT,
+        [string]$DefaultRoot
     )
 
-    $candidates = [System.Collections.Generic.List[string]]::new()
-    if (-not [string]::IsNullOrWhiteSpace($ConfiguredRoot)) {
-        $candidates.Add($ConfiguredRoot)
+    $reasonCode = if ($ProjectType -eq 'Android') { 'ANDROID_CHECK_ROOT_INVALID' } else { 'WINDOWS_CHECK_ROOT_INVALID' }
+    if ([string]::IsNullOrWhiteSpace($DefaultRoot)) {
+        $DefaultRoot = if ($ProjectType -eq 'Android') { 'C:\Dev\Android-check' } else { 'C:\Dev\Windows-check' }
     }
 
-    if ($ProjectType -eq 'Android') {
-        $candidates.Add((Split-Path -Parent $PSScriptRoot))
-        $candidates.Add('C:\Dev\Android-check')
-        $relativeEntryPoint = 'tools\InvokeProjectCheck.ps1'
+    if (-not [string]::IsNullOrWhiteSpace($ConfiguredRoot)) {
+        if (-not (Test-ProjectCheckInstallation -ProjectType $ProjectType -Root $ConfiguredRoot)) {
+            throw "${reasonCode}: configured $ProjectType-check root is missing required backend modules."
+        }
+        return (Resolve-Path -LiteralPath $ConfiguredRoot).Path
     }
-    else {
-        $candidates.Add((Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'Windows-check'))
-        $candidates.Add('C:\Dev\Windows-check')
-        $relativeEntryPoint = 'tools\InvokeWindowsProjectCheck.ps1'
+
+    $candidates = [Collections.Generic.List[string]]::new()
+    if ($ProjectType -eq 'Android' -and -not [string]::IsNullOrWhiteSpace($WindowsCheckRoot)) {
+        $windowsParent = Split-Path -Parent ([IO.Path]::GetFullPath($WindowsCheckRoot))
+        $candidates.Add((Join-Path $windowsParent 'Android-check'))
     }
+    $candidates.Add($DefaultRoot)
 
     foreach ($candidate in $candidates | Select-Object -Unique) {
-        if ([string]::IsNullOrWhiteSpace($candidate) -or -not (Test-Path -LiteralPath $candidate -PathType Container)) {
-            continue
-        }
-        $resolvedRoot = (Resolve-Path -LiteralPath $candidate).Path
-        $entryPoint = Join-Path $resolvedRoot $relativeEntryPoint
-        if (Test-Path -LiteralPath $entryPoint -PathType Leaf) {
-            return [pscustomobject]@{
-                Root = $resolvedRoot
-                EntryPoint = $entryPoint
-            }
+        if (Test-ProjectCheckInstallation -ProjectType $ProjectType -Root $candidate) {
+            return (Resolve-Path -LiteralPath $candidate).Path
         }
     }
 
-    throw "${ProjectType}_CHECK_ROOT_INVALID: a validated $relativeEntryPoint entry point was not found."
+    throw "${reasonCode}: no validated $ProjectType-check installation was found."
+}
+
+function Resolve-AndroidCheckInstallation {
+    [CmdletBinding()]
+    param(
+        [string]$AndroidCheckRoot = $env:ANDROID_CHECK_ROOT,
+        [string]$WindowsCheckRoot = $env:WINDOWS_CHECK_ROOT,
+        [string]$DefaultRoot = 'C:\Dev\Android-check'
+    )
+
+    return Resolve-ProjectCheckInstallation `
+        -ProjectType Android `
+        -ConfiguredRoot $AndroidCheckRoot `
+        -WindowsCheckRoot $WindowsCheckRoot `
+        -DefaultRoot $DefaultRoot
+}
+
+function Resolve-WindowsCheckInstallation {
+    [CmdletBinding()]
+    param([string]$WindowsCheckRoot = $env:WINDOWS_CHECK_ROOT)
+
+    return Resolve-ProjectCheckInstallation `
+        -ProjectType Windows `
+        -ConfiguredRoot $WindowsCheckRoot `
+        -DefaultRoot 'C:\Dev\Windows-check'
+}
+
+function Test-AndroidModule {
+    param([Parameter(Mandatory)][string]$Root)
+
+    $ignoredSegments = '(^|[\\/])(?:[.]git|[.]gradle|build|reports|node_modules|[.]idea|[.]worktrees)(?:[\\/]|$)'
+    $pluginPattern = @(
+        'com[.]android[.](?:application|library|dynamic-feature|test)'
+        'org[.]jetbrains[.]kotlin[.](?:android|jvm|multiplatform)'
+        'kotlin\s*\(\s*["''](?:android|jvm|multiplatform)["'']\s*\)'
+        'alias\s*\(\s*libs[.]plugins[.](?:android(?:[.][A-Za-z0-9_-]+)*|kotlin[.](?:android|jvm|multiplatform))\s*\)'
+        'id\s*\(\s*["''][A-Za-z0-9_-]+[.](?:android|kotlin)(?:[.][A-Za-z0-9_-]+)+["'']\s*\)'
+    ) -join '|'
+
+    foreach ($buildFile in Get-ChildItem -LiteralPath $Root -Recurse -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -in @('build.gradle', 'build.gradle.kts') }) {
+        $relative = [IO.Path]::GetRelativePath($Root, $buildFile.FullName)
+        if ($relative -match $ignoredSegments) {
+            continue
+        }
+        $content = Get-Content -Raw -LiteralPath $buildFile.FullName -ErrorAction SilentlyContinue
+        if ($content -match $pluginPattern) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Test-AndroidProjectRoot {
+    param([Parameter(Mandatory)][string]$Root)
+
+    $hasWrapper = (
+        (Test-Path -LiteralPath (Join-Path $Root 'gradlew') -PathType Leaf) -or
+        (Test-Path -LiteralPath (Join-Path $Root 'gradlew.bat') -PathType Leaf)
+    )
+    $hasSettings = (
+        (Test-Path -LiteralPath (Join-Path $Root 'settings.gradle') -PathType Leaf) -or
+        (Test-Path -LiteralPath (Join-Path $Root 'settings.gradle.kts') -PathType Leaf)
+    )
+    return $hasWrapper -and $hasSettings -and (Test-AndroidModule -Root $Root)
+}
+
+function Test-WindowsProjectRoot {
+    param([Parameter(Mandatory)][string]$Root)
+
+    return $null -ne (
+        Get-ChildItem -LiteralPath $Root -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Extension -in @('.sln', '.slnx') } |
+            Select-Object -First 1
+    )
+}
+
+function Find-ProjectCheckRoot {
+    param([Parameter(Mandatory)][string]$Start)
+
+    $resolved = Resolve-Path -LiteralPath $Start -ErrorAction Stop
+    $current = if ((Get-Item -LiteralPath $resolved.Path).PSIsContainer) {
+        $resolved.Path
+    }
+    else {
+        Split-Path -Parent $resolved.Path
+    }
+
+    while (-not [string]::IsNullOrWhiteSpace($current)) {
+        if (Test-AndroidProjectRoot -Root $current) {
+            return [pscustomobject]@{ ProjectType = 'Android'; Root = $current }
+        }
+        if (Test-WindowsProjectRoot -Root $current) {
+            return [pscustomobject]@{ ProjectType = 'Windows'; Root = $current }
+        }
+
+        $parent = Split-Path -Parent $current
+        if ([string]::IsNullOrWhiteSpace($parent) -or $parent -eq $current) {
+            break
+        }
+        $current = $parent
+    }
+
+    return [pscustomobject]@{ ProjectType = 'Unknown'; Root = $resolved.Path }
 }
 
 function New-RouteError {
-    param([Parameter(Mandatory)][string]$Reason)
+    param(
+        [string]$ProjectType,
+        [string]$Root,
+        [string]$ReasonCode,
+        [string]$Reason
+    )
 
-    return [pscustomobject]@{
-        ExitCode = 2
-        Reason = $Reason
-        ProjectType = $null
-        Root = $null
+    return [pscustomobject][ordered]@{
+        ProjectType = $ProjectType
+        Root = $Root
         EntryPoint = $null
         BackendCommand = $null
         InvocationStyle = $null
+        ExitCode = 2
+        ReasonCode = $ReasonCode
+        Reason = $Reason
     }
 }
 
@@ -178,79 +261,91 @@ function Resolve-ProjectCheckRoute {
     param(
         [Parameter(Mandatory)][string]$Root,
         [Parameter(Mandatory)][string]$Command,
-        [string]$AndroidCheckRoot,
-        [string]$WindowsCheckRoot
+        [string]$AndroidCheckRoot = $env:ANDROID_CHECK_ROOT,
+        [string]$WindowsCheckRoot = $env:WINDOWS_CHECK_ROOT
     )
 
+    if ($Command -notin $script:KnownCommands) {
+        return New-RouteError -ProjectType 'Unknown' -Root $Root -ReasonCode 'COMMAND_UNKNOWN' -Reason 'The project check command is not recognized.'
+    }
+
     try {
-        $project = Resolve-ProjectDirectory -Start $Root
+        $project = Find-ProjectCheckRoot -Start $Root
     }
     catch {
-        return New-RouteError -Reason "PROJECT_ROOT_ERROR: $($_.Exception.Message)"
+        return New-RouteError -ProjectType 'Unknown' -Root $Root -ReasonCode 'PROJECT_ROOT_INVALID' -Reason 'The starting directory could not be resolved.'
     }
 
-    if ($null -eq $project) {
-        return New-RouteError -Reason "PROJECT_TYPE_UNKNOWN: no Android Gradle root or Windows solution was found from '$Root'."
+    if ($project.ProjectType -eq 'Unknown') {
+        return New-RouteError -ProjectType 'Unknown' -Root $project.Root -ReasonCode 'PROJECT_TYPE_UNKNOWN' -Reason 'No supported Android or Windows project root was found.'
     }
 
-    if ($script:ProjectLocalCommands.ContainsKey($Command)) {
+    if ($script:ProjectLocalCommandMap.Contains($Command)) {
         if ($project.ProjectType -ne 'Android') {
-            return New-RouteError -Reason "COMMAND_NOT_APPLICABLE: '$Command' is only available in a configured Android project."
+            return New-RouteError -ProjectType $project.ProjectType -Root $project.Root -ReasonCode 'COMMAND_NOT_SUPPORTED' -Reason 'The project-local command is only available in Android projects.'
         }
-        $projectScript = Join-Path $project.Root "tools\$($script:ProjectLocalCommands[$Command]).ps1"
+        $projectScript = Join-Path $project.Root "tools\$($script:ProjectLocalCommandMap[$Command]).ps1"
         if (-not (Test-Path -LiteralPath $projectScript -PathType Leaf)) {
-            return New-RouteError -Reason "COMMAND_NOT_APPLICABLE: '$Command' has no project-local wrapper in '$($project.Root)'."
+            return New-RouteError -ProjectType 'Android' -Root $project.Root -ReasonCode 'COMMAND_NOT_APPLICABLE' -Reason 'The project-local command has no wrapper in this Android project.'
         }
-        return [pscustomobject]@{
-            ExitCode = 0
-            Reason = 'OK'
+        return [pscustomobject][ordered]@{
             ProjectType = 'Android'
             Root = $project.Root
             EntryPoint = $projectScript
             BackendCommand = $Command
             InvocationStyle = 'ProjectScript'
+            ExitCode = 0
+            ReasonCode = 'ROUTE_RESOLVED'
+            Reason = 'Android project-local route resolved.'
         }
     }
 
     if ($project.ProjectType -eq 'Android') {
-        if (-not $script:AndroidCommands.ContainsKey($Command)) {
-            return New-RouteError -Reason "COMMAND_NOT_APPLICABLE: '$Command' is not an Android check command."
+        if (-not $script:AndroidCommandMap.Contains($Command)) {
+            return New-RouteError -ProjectType 'Android' -Root $project.Root -ReasonCode 'COMMAND_NOT_SUPPORTED' -Reason 'The Android backend does not support this command yet.'
         }
         try {
-            $installation = Resolve-ProjectCheckInstallation -ProjectType Android -ConfiguredRoot $AndroidCheckRoot
+            $installation = Resolve-AndroidCheckInstallation -AndroidCheckRoot $AndroidCheckRoot -WindowsCheckRoot $WindowsCheckRoot
         }
         catch {
-            return New-RouteError -Reason $_.Exception.Message
+            return New-RouteError -ProjectType 'Android' -Root $project.Root -ReasonCode 'ANDROID_CHECK_ROOT_INVALID' -Reason 'The Android-check installation is not valid.'
         }
-        return [pscustomobject]@{
-            ExitCode = 0
-            Reason = 'OK'
+        return [pscustomobject][ordered]@{
             ProjectType = 'Android'
             Root = $project.Root
-            EntryPoint = $installation.EntryPoint
-            BackendCommand = $script:AndroidCommands[$Command]
+            EntryPoint = Join-Path $installation 'tools\InvokeProjectCheck.ps1'
+            BackendCommand = $script:AndroidCommandMap[$Command]
             InvocationStyle = 'AndroidCheck'
+            ExitCode = 0
+            ReasonCode = 'ROUTE_RESOLVED'
+            Reason = 'Android project route resolved.'
         }
     }
 
-    if (-not $script:WindowsCommands.ContainsKey($Command)) {
-        return New-RouteError -Reason "COMMAND_NOT_APPLICABLE: '$Command' is not a Windows check command."
+    if (-not $script:WindowsCommandMap.Contains($Command)) {
+        return New-RouteError -ProjectType 'Windows' -Root $project.Root -ReasonCode 'COMMAND_NOT_SUPPORTED' -Reason 'The Windows backend does not support this command.'
     }
     try {
-        $installation = Resolve-ProjectCheckInstallation -ProjectType Windows -ConfiguredRoot $WindowsCheckRoot
+        $installation = Resolve-WindowsCheckInstallation -WindowsCheckRoot $WindowsCheckRoot
     }
     catch {
-        return New-RouteError -Reason $_.Exception.Message
+        return New-RouteError -ProjectType 'Windows' -Root $project.Root -ReasonCode 'WINDOWS_CHECK_ROOT_INVALID' -Reason 'The Windows-check installation is not valid.'
     }
-    return [pscustomobject]@{
-        ExitCode = 0
-        Reason = 'OK'
+    return [pscustomobject][ordered]@{
         ProjectType = 'Windows'
         Root = $project.Root
-        EntryPoint = $installation.EntryPoint
-        BackendCommand = $script:WindowsCommands[$Command]
+        EntryPoint = Join-Path $installation 'tools\InvokeWindowsProjectCheck.ps1'
+        BackendCommand = $script:WindowsCommandMap[$Command]
         InvocationStyle = 'WindowsCheck'
+        ExitCode = 0
+        ReasonCode = 'ROUTE_RESOLVED'
+        Reason = 'Windows project route resolved.'
     }
 }
 
-Export-ModuleMember -Function Resolve-ProjectCheckInstallation, Resolve-ProjectCheckRoute
+Export-ModuleMember -Function @(
+    'Resolve-ProjectCheckInstallation'
+    'Resolve-AndroidCheckInstallation'
+    'Resolve-WindowsCheckInstallation'
+    'Resolve-ProjectCheckRoute'
+)

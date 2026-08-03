@@ -9,6 +9,10 @@ No previous sessions found.
 # Android-checkin arkkitehtuuri
 
 - `tools/ProjectCheckRouting.psm1` tunnistaa Android- ja Windows-projektit rakenteesta ja reitittaa profiilikomennot oikeaan keskitettyyn toteutukseen.
+- `tools/ProjectCheckCore.psm1` koostaa uuden yhteisen ytimen. `tools/core/ProjectCheckResult.psm1`, `ControlledProcess.psm1`, `RunLifecycle.psm1` ja `ProjectCheckConfiguration.psm1` omistavat rakenteiset tulokset, hallitut prosessit, atomisen ajolifecycle-julkaisun sekä deklaratiivisen konfiguraation.
+- `tools/ProjectCheckSafety.psm1` omistaa uuden ytimen lint-artefaktien validoinnin, secret-outputin sanitoinnin, DeepSec-suostumuksen ja secret-scan-politiikan.
+- `tools/ProjectCheckManifestEngine.psm1` omistaa manifestin moduuli- ja included-build-driftin, Gradle-kyvykkyyslistauksen sekä build/test-suunnitelmat. Uutta ydinlogiikkaa ei kopioida legacy-backendiin tai kuluttajaprojekteihin.
+- `tools/AndroidProjectChecks.psm1` säilyy nykyisten komentojen legacy-backendina, kunnes kuluttajat on migroitu erillisissä muutoksissa uuteen koosteytimeen.
 - `tools/AndroidProjectChecks.psm1` lukee jokaisesta Android-projektista pakollisen `config/android-check.json`-manifestin. Projektin nimi, moduulit ja Gradle-tehtavat eivat saa perustua checkout-hakemiston nimeen.
 - `tools/CheckRuntime.psm1` omistaa semanttiset tilat `CLEAN`, `FINDINGS`, `ERROR`, `NOT_APPLICABLE` ja `UNKNOWN`, prosessien timeoutit seka atomisen raporttijulkaisun.
 - Hallittu prosessiajo tyhjentää stdout- ja stderr-putket myös silloin, kun pääprosessi on jo poistunut mutta lapsiprosessi pitää putkea auki. Timeout, kutsuvan PowerShell-pipelinen `Stop()` ja Ctrl+C päättävät koko prosessipuun. OWASP Dependency-Checkin raja on 2700 sekuntia ja eksplisiittisesti hyväksytyn DeepSec-ajon 7200 sekuntia.

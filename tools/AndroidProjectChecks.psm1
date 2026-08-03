@@ -1,5 +1,9 @@
 $runtimeModulePath = Join-Path $PSScriptRoot 'CheckRuntime.psm1'
 Import-Module $runtimeModulePath -Force -ErrorAction Stop
+if ($PSVersionTable.PSVersion.Major -ge 7) {
+    $coreModulePath = Join-Path $PSScriptRoot "ProjectCheckCore.psm1"
+    Import-Module $coreModulePath -Force -Scope Local -ErrorAction Stop
+}
 
 $script:LastManagedProcessResult = $null
 $script:ActiveContext = $null
@@ -4224,6 +4228,23 @@ function Resolve-GitleaksExecutable {
 function Resolve-TruffleHogExecutable {
     param([Parameter(Mandatory)]$Context)
 
+    if (-not [string]::IsNullOrWhiteSpace($env:ANDROID_CHECK_TRUFFLEHOG_EXECUTABLE)) {
+        $candidate = $env:ANDROID_CHECK_TRUFFLEHOG_EXECUTABLE
+        if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+            throw "TOOL_MISSING: ANDROID_CHECK_TRUFFLEHOG_EXECUTABLE does not point to a file."
+        }
+        $definition = Get-LockedToolDefinition -Id 'trufflehog'
+        $versionResult = Invoke-ManagedProcess `
+            -Executable $candidate `
+            -Arguments @($definition.versionArguments) `
+            -WorkingDirectory $Context.Root `
+            -TimeoutSeconds 30
+        $versionText = "$($versionResult.StandardOutput)`n$($versionResult.StandardError)"
+        if ($versionResult.ExitCode -ne 0 -or $versionText -notmatch [regex]::Escape([string]$definition.version)) {
+            throw "TOOL_VERSION_MISMATCH: 'trufflehog' must be version $($definition.version)."
+        }
+        return (Resolve-Path -LiteralPath $candidate).Path
+    }
     return Resolve-LockedToolExecutable -Id 'trufflehog'
 }
 
@@ -5359,6 +5380,7 @@ function Invoke-DeepSecCommand {
         -ExternalAICostEstimate $ExternalAICostEstimate `
         -ExternalAIRetentionPolicy $ExternalAIRetentionPolicy
     if (-not $consent.Valid) {
+        Write-Host "ERROR/2 $($consent.ReasonCode): $($consent.Message)"
         return New-DeepSecConsentBlockedResult -Context $Context -Validation $consent
     }
 
@@ -7018,6 +7040,96 @@ function Write-CheckSummary {
     $global:AndroidProjectCheckLastExitCode = Get-CheckStateExitCode -State $aggregateState
 }
 
+function Import-AndroidManifestEngine {
+    if ($PSVersionTable.PSVersion.Major -lt 7) {
+        throw "MANIFEST_ENGINE_REQUIRES_POWERSHELL_7: build-check and test-check require PowerShell 7."
+    }
+    if ($null -eq (Get-Command New-AndroidCheckExecutionContext -ErrorAction SilentlyContinue)) {
+        throw "MANIFEST_ENGINE_UNAVAILABLE: ProjectCheckCore.psm1 did not expose the manifest engine."
+    }
+}
+
+function Write-AndroidManifestPlan {
+    param([Parameter(Mandatory)]$Plan)
+
+    if ([string]$Plan.state -eq "ERROR") {
+        Write-Output "State: ERROR"
+        Write-Output "Reason: $($Plan.reasonCode)"
+        Write-Output "Summary: $($Plan.summary)"
+        return
+    }
+
+    Write-Output "Project: $($Plan.projectId)"
+    Write-Output "Root: $($Plan.projectRoot)"
+    Write-Output "Phase: $($Plan.phase)"
+    Write-Output "Modules: $(@($Plan.modulePaths) -join ', ')"
+    Write-Output "Included builds: $(@($Plan.includedBuilds) -join ', ')"
+    Write-Output "Tasks:"
+    foreach ($task in @($Plan.tasks)) {
+        $projectPrefix = if ([string]$task.gradleProjectPath -eq ".") { "" } else { "-p $($task.gradleProjectPath) " }
+        Write-Output "  $projectPrefix$($task.path) [$($task.availability)]"
+    }
+    $capabilities = @($Plan.capabilityDiscoveryRequired)
+    Write-Output "Capability discovery: $(if ($capabilities.Count -eq 0) { 'not required' } else { $capabilities -join ', ' })"
+    Write-Output "Tools: $(@($Plan.tools) -join ', ')"
+    Write-Output "External connections: $(@($Plan.externalServices) -join ', ')"
+    Write-Output "Reports: $(@($Plan.reportPaths) -join ', ')"
+    Write-Output "Timeout: $($Plan.timeout)"
+}
+
+function Invoke-ManifestBackedAndroidCommand {
+    param(
+        [Parameter(Mandatory)][ValidateSet("build", "test")][string]$Phase,
+        [Parameter(Mandatory)][string]$Root,
+        [string]$ProjectId,
+        [switch]$ResolveOnly,
+        [switch]$PlanOnly,
+        [switch]$ListOnly
+    )
+
+    try {
+        Import-AndroidManifestEngine
+    }
+    catch {
+        $global:AndroidProjectCheckLastState = "ERROR"
+        $global:AndroidProjectCheckLastExitCode = 2
+        Write-Output "ERROR/2 CONFIG_INVALID: $($_.Exception.Message)"
+        return
+    }
+
+    $executionContext = New-AndroidCheckExecutionContext
+    if ($ResolveOnly) {
+        $project = Resolve-AndroidCheckProject -ProjectRoot $Root -ExpectedProjectId $ProjectId
+        $global:AndroidProjectCheckLastExitCode = [int]$project.exitCode
+        if ([string]$project.state -eq "ERROR") {
+            Write-Output "ERROR/2: CONFIG_INVALID"
+        }
+        else {
+            Write-Output $project.root
+        }
+        return
+    }
+
+    if ($PlanOnly -or $ListOnly) {
+        $plan = Get-AndroidManifestPhasePlan `
+            -ProjectRoot $Root `
+            -Phase $Phase `
+            -ExecutionContext $executionContext `
+            -ExpectedProjectId $ProjectId
+        $global:AndroidProjectCheckLastExitCode = [int]$plan.exitCode
+        Write-AndroidManifestPlan -Plan $plan
+        return
+    }
+
+    $result = Invoke-AndroidManifestPhase `
+        -ProjectRoot $Root `
+        -Phase $Phase `
+        -ExecutionContext $executionContext `
+        -ExpectedProjectId $ProjectId
+    $global:AndroidProjectCheckLastExitCode = [int]$result.exitCode
+    Write-Output $result
+}
+
 function Invoke-AndroidProjectCheck {
     [CmdletBinding()]
     param(
@@ -7026,6 +7138,7 @@ function Invoke-AndroidProjectCheck {
         [string]$Command,
 
         [string]$Root = (Get-Location).Path,
+        [AllowNull()][AllowEmptyString()][string]$ProjectId,
         [switch]$ResolveOnly,
         [switch]$PlanOnly,
         [Alias("List")]
@@ -7041,6 +7154,7 @@ function Invoke-AndroidProjectCheck {
         [switch]$ReportCustom,
         [switch]$Revalidate,
         [switch]$History,
+        [AllowNull()][AllowEmptyString()][string]$CommitRange,
         [switch]$AllowExternalAI,
         [string]$Provider,
         [string]$ExternalAIDataScope,
@@ -7050,6 +7164,17 @@ function Invoke-AndroidProjectCheck {
 
     Initialize-AndroidCheckEnvironment
     $global:AndroidProjectCheckLastExitCode = 0
+
+    if ($Command -in @("build-check", "test-check")) {
+        Invoke-ManifestBackedAndroidCommand `
+            -Phase $(if ($Command -eq "build-check") { "build" } else { "test" }) `
+            -Root $Root `
+            -ProjectId $ProjectId `
+            -ResolveOnly:$ResolveOnly `
+            -PlanOnly:$PlanOnly `
+            -ListOnly:$ListOnly
+        return
+    }
 
     if ($History -and $Command -notin @("secret-scan", "security-check")) {
         $global:AndroidProjectCheckLastState = "ERROR"

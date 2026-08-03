@@ -1,5 +1,17 @@
 {
   "schemaVersion": 1,
+  "artifacts": [
+    {
+      "id": "trufflehog",
+      "version": "3.96.0",
+      "sourceUrl": "https://github.com/trufflesecurity/trufflehog/releases/download/v3.96.0/trufflehog_3.96.0_windows_amd64.tar.gz",
+      "artifactName": "trufflehog_3.96.0_windows_amd64.tar.gz",
+      "sha256": "fbf918c52a1f29be96344e1c4696fe019cfc34fb1184fab31cf3e8347917b43a",
+      "os": ["windows"],
+      "architectures": ["x64"],
+      "versionCommand": ["trufflehog", "--version"]
+    }
+  ],
   "verifiedAt": "2026-07-28",
   "installDuringChecks": false,
   "tools": [

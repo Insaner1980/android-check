@@ -6,6 +6,7 @@ param(
     [string]$ProjectCheckCommand,
 
     [string]$Root = (Get-Location).Path,
+    [AllowNull()][AllowEmptyString()][string]$ProjectId,
     [switch]$ResolveOnly,
     [switch]$PlanOnly,
     [Alias("List")]
@@ -21,8 +22,9 @@ param(
     [switch]$ReportCustom,
     [switch]$Revalidate,
     [switch]$History,
+    [AllowNull()][AllowEmptyString()][string]$CommitRange,
     [switch]$AllowExternalAI,
-    [string]$Provider,
+    [AllowNull()][AllowEmptyString()][string]$Provider,
     [string]$ExternalAIDataScope,
     [string]$ExternalAICostEstimate,
     [string]$ExternalAIRetentionPolicy

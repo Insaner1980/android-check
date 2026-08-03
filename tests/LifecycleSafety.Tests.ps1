@@ -40,7 +40,7 @@ try {
     try {
         $escaped = $false
         try {
-            $lockOutput = Invoke-AndroidProjectCheck -Command "build-check" -Root $lockedRoot 6>&1 | Out-String
+            $lockOutput = Invoke-AndroidProjectCheck -Command "lint-check" -Root $lockedRoot 6>&1 | Out-String
         }
         catch {
             $escaped = $true
