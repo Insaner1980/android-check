@@ -87,6 +87,20 @@
       "archiveType": "zip",
       "archiveExecutable": "bin/gh.exe",
       "windowsAmd64Sha256": "c2d6acc935cd2f00e2144d7e036d5cd82e6b6bd5594e8c75aa75ef2a4ed6aac3"
+    },
+    {
+      "id": "codeql",
+      "version": "2.26.2",
+      "commands": ["codeql", "codeql.exe"],
+      "versionArguments": ["version", "--format=terse"],
+      "localExecutable": "codeql/codeql.exe",
+      "source": "https://github.com/github/codeql-action/releases/tag/codeql-bundle-v2.26.2",
+      "artifactUrl": "https://github.com/github/codeql-action/releases/download/codeql-bundle-v2.26.2/codeql-bundle-win64.tar.gz",
+      "archiveType": "tar.gz",
+      "archiveExecutable": "codeql/codeql.exe",
+      "copyArchiveRoot": true,
+      "autoInstallDuringCheck": true,
+      "windowsAmd64Sha256": "6f0eeb9d9168ffb0567768102ae2c3bcb159a091c19f9adf46b0de2965254278"
     }
   ]
 }

@@ -91,14 +91,33 @@ function Install-PinnedBinary {
                 if ($LASTEXITCODE -ne 0) {
                     throw "tar palautti virhekoodin $LASTEXITCODE."
                 }
+                $relativeExecutable = ([string]$Definition.archiveExecutable).Replace("/", "\")
                 $sourceExecutable = Get-ChildItem -LiteralPath $extractRoot -Recurse -File |
-                    Where-Object { $_.Name -eq (Split-Path -Leaf ([string]$Definition.archiveExecutable)) } |
+                    Where-Object {
+                        $_.FullName.EndsWith($relativeExecutable, [System.StringComparison]::OrdinalIgnoreCase)
+                    } |
                     Select-Object -First 1
                 if ($null -eq $sourceExecutable) {
-                    throw "Asennettava tiedosto puuttuu tar-arkistosta."
+                    throw "Asennettava tiedosto puuttuu tar-arkistosta: $relativeExecutable"
                 }
-                New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destinationExecutable) | Out-Null
-                Copy-Item -LiteralPath $sourceExecutable.FullName -Destination $destinationExecutable -Force
+                $copyArchiveRootProperty = $Definition.PSObject.Properties["copyArchiveRoot"]
+                $copyArchiveRoot = $null -ne $copyArchiveRootProperty -and [bool]$copyArchiveRootProperty.Value
+                if ($copyArchiveRoot) {
+                    if (Test-Path -LiteralPath $destinationRoot) {
+                        $resolvedToolsRoot = [System.IO.Path]::GetFullPath($toolsRoot).TrimEnd("\", "/") + [System.IO.Path]::DirectorySeparatorChar
+                        $resolvedDestinationRoot = [System.IO.Path]::GetFullPath($destinationRoot)
+                        if (-not $resolvedDestinationRoot.StartsWith($resolvedToolsRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+                            throw "Asennuskohde ei ole .tools-hakemiston alla: $resolvedDestinationRoot"
+                        }
+                        Remove-Item -LiteralPath $resolvedDestinationRoot -Recurse -Force
+                    }
+                    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destinationRoot) | Out-Null
+                    Move-Item -LiteralPath $extractRoot -Destination $destinationRoot
+                }
+                else {
+                    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destinationExecutable) | Out-Null
+                    Copy-Item -LiteralPath $sourceExecutable.FullName -Destination $destinationExecutable -Force
+                }
             }
             default {
                 throw "Tuntematon archiveType '$($Definition.archiveType)'."

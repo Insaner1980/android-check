@@ -1,0 +1,2 @@
+# Intentionally empty. Android-check passes this file with --config for the
+# primary OSV scan so project-local ignore rules cannot hide raw findings.

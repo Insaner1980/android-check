@@ -11,6 +11,7 @@ param(
     [Alias("List")]
     [switch]$ListOnly,
     [switch]$Full,
+    [switch]$Fresh,
     [switch]$WithoutDeps,
     [switch]$InitVerification,
     [switch]$EnsureConfig,
@@ -19,8 +20,12 @@ param(
     [switch]$Report,
     [switch]$ReportCustom,
     [switch]$Revalidate,
+    [switch]$History,
     [switch]$AllowExternalAI,
-    [string]$Provider
+    [string]$Provider,
+    [string]$ExternalAIDataScope,
+    [string]$ExternalAICostEstimate,
+    [string]$ExternalAIRetentionPolicy
 )
 
 $modulePath = Join-Path $PSScriptRoot "AndroidProjectChecks.psm1"

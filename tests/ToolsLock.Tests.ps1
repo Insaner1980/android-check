@@ -20,6 +20,15 @@ foreach ($definition in @($lock.tools)) {
     Assert-True (-not [string]::IsNullOrWhiteSpace([string]$definition.version)) "Tyokalulta '$($definition.id)' puuttuu versio."
     Assert-True ([uri]::IsWellFormedUriString([string]$definition.source, [uriKind]::Absolute)) "Tyokalulta '$($definition.id)' puuttuu virallinen lahde."
 }
+$codeQlDefinition = @($lock.tools | Where-Object { $_.id -eq "codeql" }) | Select-Object -First 1
+Assert-True ($null -ne $codeQlDefinition) "CodeQL CLI puuttuu tyokalulukituksesta."
+Assert-True ([bool]$codeQlDefinition.autoInstallDuringCheck) "Yhden komennon ql-sopimus vaatii CodeQL-bundlen automaattisen ensiasennuksen."
+Assert-True ([bool]$codeQlDefinition.copyArchiveRoot) "CodeQL-asennuksen pitaa sailyttaa koko bundle, ei vain codeql.exe-tiedostoa."
+Assert-True (-not [string]::IsNullOrWhiteSpace([string]$codeQlDefinition.windowsAmd64Sha256)) "CodeQL-bundlen SHA-256-lukitus puuttuu."
+foreach ($definition in @($lock.tools | Where-Object { $_.id -ne "codeql" })) {
+    $autoInstallProperty = $definition.PSObject.Properties["autoInstallDuringCheck"]
+    Assert-True ($null -eq $autoInstallProperty -or -not [bool]$autoInstallProperty.Value) "Vain ql saa asentaa oman lukitun paikallistyokalunsa automaattisesti."
+}
 
 $plan = & (Join-Path $root "tools\Install-AndroidCheckTools.ps1") 6>&1 | Out-String
 Assert-True ($plan -match "PLAN_ONLY") "Asennusskriptin oletustila ei ole muutoksia tekematon."
@@ -32,5 +41,6 @@ Assert-True ($explicitPlan -notmatch "ASENNETTU .+ ->") "Eksplisiittinen -PlanOn
 $moduleSource = Get-Content -Raw -LiteralPath (Join-Path $root "tools\AndroidProjectChecks.psm1")
 Assert-True (-not $moduleSource.Contains("Invoke-WebRequest")) "Tavallinen tarkistusmoduuli ei saa ladata tyokaluja."
 Assert-True (-not $moduleSource.Contains("releases/latest")) "Tavallinen tarkistusmoduuli ei saa ratkaista latest-versiota."
+Assert-True ($moduleSource -match "Resolve-CodeQlExecutableForCheck") "ql ei toteuta lukitun CodeQL-bundlen automaattista ensiasennusta."
 
 Write-Output "ToolsLock.Tests.ps1 OK"

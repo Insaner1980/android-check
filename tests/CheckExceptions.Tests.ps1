@@ -28,25 +28,30 @@ function Write-Registry {
     param(
         [string]$Expires = "2099-12-31",
         [string]$Scope = "src/main/Example.kt rule",
-        [string]$Selector = "EXAMPLE_RULE"
+        [string]$Selector = "EXAMPLE_RULE",
+        [string]$Tool = "fixture",
+        [string]$Rule = "EXAMPLE_RULE",
+        [string]$FindingPath = ""
     )
+    $exception = [ordered]@{
+        id = "fixture-exception"
+        tool = $Tool
+        rule = $Rule
+        scope = $Scope
+        reason = "Controlled validator fixture."
+        owner = "tests"
+        added = "2026-07-28"
+        expires = $Expires
+        tracking = "local-review:fixture-exception"
+        sourcePath = "source.txt"
+        selector = $Selector
+    }
+    if (-not [string]::IsNullOrWhiteSpace($FindingPath)) {
+        $exception.findingPath = $FindingPath
+    }
     $registry = [ordered]@{
         schemaVersion = 1
-        exceptions = @(
-            [ordered]@{
-                id = "fixture-exception"
-                tool = "fixture"
-                rule = "EXAMPLE_RULE"
-                scope = $Scope
-                reason = "Controlled validator fixture."
-                owner = "tests"
-                added = "2026-07-28"
-                expires = $Expires
-                tracking = "local-review:fixture-exception"
-                sourcePath = "source.txt"
-                selector = $Selector
-            }
-        )
+        exceptions = @($exception)
     }
     $registry | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $tempRoot "check-exceptions.json") -Encoding utf8
 }
@@ -87,6 +92,25 @@ try {
             Assert-CheckExceptionsConfig -Root $Root -RelativePath "check-exceptions.json"
         } $tempRoot
     } "selector is stale" "Stale exception selector did not fail closed."
+
+    Write-Registry -Tool "mobsfscan" -Rule "android_task_hijacking2"
+    Assert-ThrowsLike {
+        & $module {
+            param($Root)
+            Assert-CheckExceptionsConfig -Root $Root -RelativePath "check-exceptions.json"
+        } $tempRoot
+    } "findingPath" "MobSF-poikkeus ilman täsmällistä findingPath-rajausta ei pysähtynyt."
+
+    New-Item -ItemType Directory -Force -Path (Join-Path $tempRoot "app\src\main") | Out-Null
+    Set-Content -LiteralPath (Join-Path $tempRoot "app\src\main\AndroidManifest.xml") -Encoding utf8 -Value "<manifest />"
+    Write-Registry -Tool "mobsfscan" -Rule "android_task_hijacking2" -FindingPath "app/src/main/AndroidManifest.xml"
+    $validMobSf = & $module {
+        param($Root)
+        Assert-CheckExceptionsConfig -Root $Root -RelativePath "check-exceptions.json"
+    } $tempRoot
+    if ($validMobSf.Count -ne 1) {
+        throw "Täsmällistä MobSF-poikkeusta ei hyväksytty."
+    }
 
     Write-Output "CheckExceptions.Tests.ps1 OK"
 }
