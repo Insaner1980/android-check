@@ -9,7 +9,6 @@ $projectRoots = @(
     "C:\Dev\Corners_Apart_Android",
     "C:\Dev\KnitTools",
     "C:\Dev\dBcheck",
-    "C:\Dev\FrameFix",
     "C:\Dev\runcheck"
 )
 $wrapperNames = @(

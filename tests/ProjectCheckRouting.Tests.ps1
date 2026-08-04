@@ -156,10 +156,9 @@ try {
         'Corners_Apart_Android',
         'dBcheck',
         'DropHold',
-        'FrameFix',
         'KnitTools',
         'Numeris_Android',
-        'Phonecheck',
+        'fonecheck',
         'runcheck'
     )) {
         $targetRoot = Join-Path $targetWorktreeRoot $projectName
