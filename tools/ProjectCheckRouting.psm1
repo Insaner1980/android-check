@@ -33,6 +33,11 @@ $script:WindowsCommandMap = [ordered]@{
     db = 'dependabot'
 }
 
+$script:ProjectLocalCommandMap = [ordered]@{
+    rs = 'rs'
+    rst = 'rst'
+}
+
 $script:KnownCommands = @(
     'lc'
     'sc'
@@ -244,6 +249,7 @@ function New-RouteError {
         Root = $Root
         EntryPoint = $null
         BackendCommand = $null
+        InvocationStyle = $null
         ExitCode = 2
         ReasonCode = $ReasonCode
         Reason = $Reason
@@ -274,6 +280,26 @@ function Resolve-ProjectCheckRoute {
         return New-RouteError -ProjectType 'Unknown' -Root $project.Root -ReasonCode 'PROJECT_TYPE_UNKNOWN' -Reason 'No supported Android or Windows project root was found.'
     }
 
+    if ($script:ProjectLocalCommandMap.Contains($Command)) {
+        if ($project.ProjectType -ne 'Android') {
+            return New-RouteError -ProjectType $project.ProjectType -Root $project.Root -ReasonCode 'COMMAND_NOT_SUPPORTED' -Reason 'The project-local command is only available in Android projects.'
+        }
+        $projectScript = Join-Path $project.Root "tools\$($script:ProjectLocalCommandMap[$Command]).ps1"
+        if (-not (Test-Path -LiteralPath $projectScript -PathType Leaf)) {
+            return New-RouteError -ProjectType 'Android' -Root $project.Root -ReasonCode 'COMMAND_NOT_APPLICABLE' -Reason 'The project-local command has no wrapper in this Android project.'
+        }
+        return [pscustomobject][ordered]@{
+            ProjectType = 'Android'
+            Root = $project.Root
+            EntryPoint = $projectScript
+            BackendCommand = $Command
+            InvocationStyle = 'ProjectScript'
+            ExitCode = 0
+            ReasonCode = 'ROUTE_RESOLVED'
+            Reason = 'Android project-local route resolved.'
+        }
+    }
+
     if ($project.ProjectType -eq 'Android') {
         if (-not $script:AndroidCommandMap.Contains($Command)) {
             return New-RouteError -ProjectType 'Android' -Root $project.Root -ReasonCode 'COMMAND_NOT_SUPPORTED' -Reason 'The Android backend does not support this command yet.'
@@ -289,6 +315,7 @@ function Resolve-ProjectCheckRoute {
             Root = $project.Root
             EntryPoint = Join-Path $installation 'tools\InvokeProjectCheck.ps1'
             BackendCommand = $script:AndroidCommandMap[$Command]
+            InvocationStyle = 'AndroidCheck'
             ExitCode = 0
             ReasonCode = 'ROUTE_RESOLVED'
             Reason = 'Android project route resolved.'
@@ -309,6 +336,7 @@ function Resolve-ProjectCheckRoute {
         Root = $project.Root
         EntryPoint = Join-Path $installation 'tools\InvokeWindowsProjectCheck.ps1'
         BackendCommand = $script:WindowsCommandMap[$Command]
+        InvocationStyle = 'WindowsCheck'
         ExitCode = 0
         ReasonCode = 'ROUTE_RESOLVED'
         Reason = 'Windows project route resolved.'
