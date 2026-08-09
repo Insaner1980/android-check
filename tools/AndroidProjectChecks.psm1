@@ -13,6 +13,7 @@ $script:OwaspTimeoutSeconds = 2700
 $script:DeepSecTimeoutSeconds = 7200
 $script:MobSfRelevantSourceExtensions = @(".java", ".kt", ".xml")
 $script:CodeQlQuerySuite = "codeql/java-queries:codeql-suites/java-code-scanning.qls"
+$script:CodeQlKotlinCompilerStrategy = "out-of-process"
 $script:CodeQlCreateTimeoutSeconds = 7200
 $script:CodeQlAnalyzeTimeoutSeconds = 3600
 
@@ -3245,23 +3246,34 @@ function Get-OsvJsonSummary {
 
     $results = if ($null -eq $json.results) { @() } else { @($json.results) }
     $resultCount = $results.Count
+    $sourcePaths = [System.Collections.Generic.List[string]]::new()
     $packageCount = 0
     $findingCount = 0
 
     foreach ($result in $results) {
+        if (
+            $null -ne $result -and
+            $null -ne $result.PSObject.Properties["source"] -and
+            $null -ne $result.source -and
+            $null -ne $result.source.PSObject.Properties["path"] -and
+            -not [string]::IsNullOrWhiteSpace([string]$result.source.path)
+        ) {
+            $sourcePaths.Add([string]$result.source.path)
+        }
         foreach ($package in @($result.packages)) {
             $packageCount++
-            $groups = @($package.groups)
+            $groups = @($package.groups | Where-Object { $null -ne $_ })
             if ($groups.Count -gt 0) {
                 $findingCount += $groups.Count
             } else {
-                $findingCount += @($package.vulnerabilities).Count
+                $findingCount += @($package.vulnerabilities | Where-Object { $null -ne $_ }).Count
             }
         }
     }
 
     return [pscustomobject]@{
         ResultCount = $resultCount
+        SourcePaths = @($sourcePaths | Sort-Object -Unique)
         PackageCount = $packageCount
         FindingCount = $findingCount
     }
@@ -3309,7 +3321,7 @@ function Get-OsvFindingRecords {
                 }
             }
 
-            $groups = @($packageEntry.groups)
+            $groups = @($packageEntry.groups | Where-Object { $null -ne $_ })
             if ($groups.Count -gt 0) {
                 foreach ($group in $groups) {
                     $ids = @(
@@ -3756,7 +3768,8 @@ function Add-OsvScanSummary {
             "OSV-yhteenveto"
             "Poikkeukseton JSON: $([IO.Path]::GetFileName($RawJsonPath))"
             "Poikkeuksettomat OSV-tuloskohteet: $($rawSummary.ResultCount)"
-            "Poikkeuksettomat paketit joissa loydoksia: $($rawSummary.PackageCount)"
+            "Poikkeuksettomat skannatut lahteet: $($rawSummary.SourcePaths.Count)"
+            "Poikkeuksettomat skannatut paketit: $($rawSummary.PackageCount)"
             "Poikkeuksettomat OSV-loydokset: $($rawSummary.FindingCount)"
             "Projektipoikkeuksilla suodatettu JSON: $([IO.Path]::GetFileName($FilteredJsonPath))"
             "Projektipoikkeusten jalkeiset OSV-loydokset: $($filteredSummary.FindingCount)"
@@ -3811,6 +3824,7 @@ function Add-OsvScanSummary {
         return [pscustomobject]@{
             Valid = $true
             ResultCount = $rawSummary.ResultCount
+            SourcePaths = @($rawSummary.SourcePaths)
             PackageCount = $rawSummary.PackageCount
             FindingCount = $rawSummary.FindingCount
             FilteredFindingCount = $filteredSummary.FindingCount
@@ -3836,6 +3850,7 @@ function Add-OsvScanSummary {
         return [pscustomobject]@{
             Valid = $false
             ResultCount = 0
+            SourcePaths = @()
             PackageCount = 0
             FindingCount = 0
             FilteredFindingCount = 0
@@ -3912,10 +3927,10 @@ function Invoke-OsvScanCommand {
         "source",
         "--recursive",
         "--allow-no-lockfiles",
+        "--all-packages",
         "--experimental-exclude", ".worktrees",
         "--experimental-exclude", ".deepsec",
         "--experimental-exclude", "caches",
-        "--experimental-exclude", "gradle",
         "--format", "json",
         "--verbosity", "error"
     )
@@ -3964,9 +3979,27 @@ function Invoke-OsvScanCommand {
     ) {
         return New-CheckResult -Name "osv-scanner" -Report $reportPath -ExitCode 2 -State "ERROR" -ReasonCode "REPORT_INCONSISTENT"
     }
+    $androidDependencyMetadataCovered = $false
+    foreach ($sourcePath in @($jsonSummary.SourcePaths)) {
+        $normalizedSourcePath = ([string]$sourcePath).Replace('\', '/')
+        if (
+            $normalizedSourcePath.Equals("gradle/verification-metadata.xml", [StringComparison]::OrdinalIgnoreCase) -or
+            $normalizedSourcePath.EndsWith("/gradle/verification-metadata.xml", [StringComparison]::OrdinalIgnoreCase)
+        ) {
+            $androidDependencyMetadataCovered = $true
+            break
+        }
+    }
+    if ($jsonSummary.PackageCount -eq 0 -or -not $androidDependencyMetadataCovered) {
+        Add-Content -LiteralPath $reportPath -Encoding utf8 -Value @(
+            "",
+            "OSV-kattavuus on puutteellinen: gradle/verification-metadata.xml ei sisaltynyt skannattuihin lahteisiin tai skannattuja paketteja oli 0."
+        )
+        return New-CheckResult -Name "osv-scanner" -Report $reportPath -ExitCode 2 -State "ERROR" -ReasonCode "COVERAGE_INCOMPLETE"
+    }
     if ($jsonSummary.BlockingCount -gt 0) {
         $reasonCode = if ($jsonSummary.PackageSuppressedCount -gt 0) { "PACKAGE_OVERRIDE_FINDINGS_PRESENT" } else { "FINDINGS_PRESENT" }
-        return New-CheckResult -Name "osv-scanner" -Report $reportPath -ExitCode 1 -State "FINDINGS" -ReasonCode $reasonCode -AdvisoryCount $jsonSummary.WarningCount
+        return New-CheckResult -Name "osv-scanner" -Report $reportPath -ExitCode 1 -State "FINDINGS" -ReasonCode $reasonCode -AdvisoryCount $jsonSummary.WarningCount -FindingCount $jsonSummary.BlockingCount
     }
     return New-CheckResult -Name "osv-scanner" -Report $reportPath -ExitCode 0 -State "CLEAN" -ReasonCode "CLEAN" -AdvisoryCount $jsonSummary.WarningCount
 }
@@ -4085,6 +4118,9 @@ function Invoke-OwaspDependencyCheck {
     if (-not [string]::IsNullOrWhiteSpace($nvdApiKey)) {
         $envMap["NVD_API_KEY"] = $nvdApiKey
     }
+    else {
+        $envMap["NVD_API_KEY"] = $null
+    }
 
     Ensure-ReportsDir -Context $Context
     $suppressionPaths = @(
@@ -4201,10 +4237,11 @@ function Invoke-OwaspDependencyCheck {
         return New-CheckResult -Name "owasp dependency-check" -Report $reportPath -ExitCode 2 -State "ERROR" -ReasonCode "REPORT_INVALID" -Scope $owaspScope
     }
 
-    if ($nativeCode -ne 0) {
+    $findingThresholdFailure = $nativeCode -eq 1 -and $packageVulns.Count -gt 0
+    if ($nativeCode -ne 0 -and -not $findingThresholdFailure) {
         return New-CheckResult -Name "owasp dependency-check" -Report $reportPath -ExitCode 2 -State "ERROR" -ReasonCode "TOOL_ERROR" -Scope $owaspScope
     }
-    return New-CheckResult -Name "owasp dependency-check" -Report $reportPath -ExitCode $code -Scope $owaspScope
+    return New-CheckResult -Name "owasp dependency-check" -Report $reportPath -ExitCode $code -FindingCount $packageVulns.Count -Scope $owaspScope
 }
 
 function Invoke-DependencyCheckCommand {
@@ -6035,11 +6072,28 @@ function Get-CodeQlRemoteOutcome {
             -TimeoutSeconds 120
         $runText = ([string]$runResult.StandardOutput).Trim()
         if ($runResult.TimedOut -or $runResult.ExitCode -ne 0) {
-            throw "CodeQL-workflow-tilaa ei voitu lukea: $(([string]$runResult.StandardError).Trim())"
+            $runError = ([string]$runResult.StandardError).Trim()
+            if (
+                -not $runResult.TimedOut -and
+                $runError -match '(?i)(could not find any workflows named|HTTP\s+404:\s+workflow\s+\S+\s+not found on the default branch)'
+            ) {
+                return [pscustomobject]@{
+                    State = "NOT_APPLICABLE"
+                    ReasonCode = "REMOTE_WORKFLOW_NOT_PUBLISHED"
+                    AnalyzedSha = ""
+                    Lines = @("REMOTE: NOT_APPLICABLE - paikallinen CodeQL-workflow ei ole viela GitHubin oletushaarassa.")
+                }
+            }
+            throw "CodeQL-workflow-tilaa ei voitu lukea: $runError"
         }
         $runs = if ([string]::IsNullOrWhiteSpace($runText)) { @() } else { @($runText | ConvertFrom-Json -ErrorAction Stop) }
         if ($runs.Count -eq 0) {
-            throw "CodeQL-workflowlle ei loytynyt GitHub Actions -ajoja."
+            return [pscustomobject]@{
+                State = "NOT_APPLICABLE"
+                ReasonCode = "REMOTE_WORKFLOW_HAS_NO_RUNS"
+                AnalyzedSha = ""
+                Lines = @("REMOTE: NOT_APPLICABLE - CodeQL-workflow on julkaistu, mutta GitHub Actions -ajoja ei ole viela valmistunut.")
+            }
         }
         $latest = $runs[0]
         $runLine = "{0}`t{1}`t{2}`t{3}`t{4}`t{5}`t{6}`t{7}" -f $latest.status, $latest.conclusion, $latest.displayTitle, $latest.workflowName, $latest.headBranch, $latest.event, $latest.databaseId, $latest.createdAt
@@ -6086,7 +6140,7 @@ function Get-CodeQlRemoteOutcome {
             }
         }
         if ($openAlertCount -gt 0) {
-            return [pscustomobject]@{ State = "FINDINGS"; ReasonCode = "REMOTE_ALERTS_OPEN"; AnalyzedSha = $expectedSha; Lines = $lines + "REMOTE: FINDINGS - avoimia CodeQL-halytyksia: $openAlertCount; $($latest.url)" }
+            return [pscustomobject]@{ State = "FINDINGS"; ReasonCode = "REMOTE_ALERTS_OPEN"; AnalyzedSha = $expectedSha; FindingCount = $openAlertCount; Lines = $lines + "REMOTE: FINDINGS - avoimia CodeQL-halytyksia: $openAlertCount; $($latest.url)" }
         }
         return [pscustomobject]@{ State = "CLEAN"; ReasonCode = "CLEAN"; AnalyzedSha = $expectedSha; Lines = $lines + "REMOTE: CLEAN - workflow onnistui ja avoimia CodeQL-halytyksia ei ole: $($latest.url)" }
     }
@@ -6145,6 +6199,7 @@ function Get-CodeQlInputFingerprint {
     $records = [System.Collections.Generic.List[string]]::new()
     $records.Add("codeql=$CodeQlVersion")
     $records.Add("suite=$($script:CodeQlQuerySuite)")
+    $records.Add("kotlinCompilerStrategy=$($script:CodeQlKotlinCompilerStrategy)")
     $records.Add("tasks=$(@($Context.Config.BuildTasks) -join ',')")
     foreach ($relativePath in $relevantPaths) {
         $fullPath = Join-Path $Context.Root ([string]$relativePath).Replace("/", "\")
@@ -6167,7 +6222,45 @@ function Get-CodeQlSarifSummary {
     }
     $sarif = Get-Content -Raw -LiteralPath $Path -Encoding utf8 | ConvertFrom-Json -ErrorAction Stop
     $findings = [System.Collections.Generic.List[object]]::new()
+    $expectedProductionSources = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $extractedSources = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $invocationCount = 0
+    $diagnosticCount = 0
     foreach ($run in @($sarif.runs)) {
+        foreach ($invocation in @($run.invocations | Where-Object { $null -ne $_ })) {
+            $invocationCount++
+            if (
+                $null -eq $invocation.PSObject.Properties["executionSuccessful"] -or
+                -not [bool]$invocation.executionSuccessful
+            ) {
+                throw "CodeQL SARIF ilmoittaa epaonnistuneesta analyysiajosta."
+            }
+
+            foreach ($notification in @($invocation.toolExecutionNotifications | Where-Object { $null -ne $_ })) {
+                $descriptorId = [string]$notification.descriptor.id
+                if ($descriptorId -in @("java/diagnostics/extraction-errors", "java/diagnostics/extraction-warnings")) {
+                    $diagnosticCount++
+                }
+                if ($descriptorId -notin @("java/baseline/expected-extracted-files", "java/diagnostics/successfully-extracted-files")) {
+                    continue
+                }
+
+                foreach ($location in @($notification.locations | Where-Object { $null -ne $_ })) {
+                    $uri = [string]$location.physicalLocation.artifactLocation.uri
+                    if ([string]::IsNullOrWhiteSpace($uri)) {
+                        continue
+                    }
+                    $normalizedUri = $uri.Replace("\", "/").TrimStart(".", "/")
+                    if ($descriptorId -eq "java/diagnostics/successfully-extracted-files") {
+                        [void]$extractedSources.Add($normalizedUri)
+                    }
+                    elseif ($normalizedUri -match '(?i)(^|/)src/main/.*\.(java|kt)$') {
+                        [void]$expectedProductionSources.Add($normalizedUri)
+                    }
+                }
+            }
+        }
+
         foreach ($result in @($run.results)) {
             if ($null -eq $result) {
                 continue
@@ -6184,9 +6277,30 @@ function Get-CodeQlSarifSummary {
             })
         }
     }
+
+    if ($invocationCount -eq 0) {
+        throw "CodeQL SARIF ei sisalla analyysiajon valmistumistietoa."
+    }
+    if ($expectedProductionSources.Count -eq 0) {
+        throw "CodeQL-kattavuutta ei voitu varmistaa: SARIF ei ilmoita odotettuja src/main Java/Kotlin -lahteita."
+    }
+
+    $missingProductionSources = @(
+        $expectedProductionSources |
+            Where-Object { -not $extractedSources.Contains($_) } |
+            Sort-Object
+    )
+    if ($missingProductionSources.Count -gt 0) {
+        $example = $missingProductionSources | Select-Object -First 1
+        throw "CodeQL-kattavuus on puutteellinen: $($missingProductionSources.Count)/$($expectedProductionSources.Count) src/main Java/Kotlin -lahdetta jai purkamatta. Esimerkki: $example"
+    }
+
     return [pscustomobject]@{
         FindingCount = $findings.Count
         Findings = @($findings)
+        ProductionSourceCount = $expectedProductionSources.Count
+        ProductionCoveredCount = $expectedProductionSources.Count - $missingProductionSources.Count
+        DiagnosticCount = $diagnosticCount
     }
 }
 
@@ -6268,7 +6382,7 @@ function Invoke-CodeQlLocalOutcome {
         $codeQlVersion = [string]$definition.version
         $fingerprintBefore = Get-CodeQlInputFingerprint -Context $Context -GitState $GitState -CodeQlVersion $codeQlVersion
         if ($fingerprintBefore.FileCount -eq 0) {
-            return [pscustomobject]@{ State = "NOT_APPLICABLE"; ReasonCode = "NO_CODEQL_INPUTS"; Lines = @("LOCAL WORKTREE: NOT_APPLICABLE - Java/Kotlin- tai build-inputteja ei loytynyt.") }
+            return [pscustomobject]@{ State = "NOT_APPLICABLE"; ReasonCode = "NO_CODEQL_INPUTS"; FindingCount = 0; DiagnosticCount = 0; Lines = @("LOCAL WORKTREE: NOT_APPLICABLE - Java/Kotlin- tai build-inputteja ei loytynyt.") }
         }
         $cacheRoot = Join-Path $Context.ReportsRoot ".codeql-cache"
         $cacheMetadataPath = Join-Path $cacheRoot "local-result.json"
@@ -6288,7 +6402,9 @@ function Invoke-CodeQlLocalOutcome {
                     return [pscustomobject]@{
                         State = $cachedState
                         ReasonCode = if ($cachedState -eq "CLEAN") { "LOCAL_CACHE_CLEAN" } else { "LOCAL_CACHE_FINDINGS" }
-                        Lines = @("LOCAL WORKTREE: $cachedState - varmennettu valimuistiosuma; inputteja $($fingerprintBefore.FileCount), loydoksia $($cachedSummary.FindingCount).")
+                        FindingCount = $cachedSummary.FindingCount
+                        DiagnosticCount = $cachedSummary.DiagnosticCount
+                        Lines = @("LOCAL WORKTREE: $cachedState - varmennettu valimuistiosuma; tuotantolahteet $($cachedSummary.ProductionCoveredCount)/$($cachedSummary.ProductionSourceCount), loydoksia $($cachedSummary.FindingCount), diagnostiikkoja $($cachedSummary.DiagnosticCount).")
                     }
                 }
             }
@@ -6308,7 +6424,12 @@ function Invoke-CodeQlLocalOutcome {
         $databasePath = Join-Path $workRoot "database"
         New-Item -ItemType Directory -Force -Path $workRoot | Out-Null
         try {
-            $buildArguments = @("clean") + $buildTasks + @("--no-daemon", "--console=plain", "--no-build-cache")
+            $buildArguments = @("clean") + $buildTasks + @(
+                "-Pkotlin.compiler.execution.strategy=$($script:CodeQlKotlinCompilerStrategy)",
+                "--no-daemon",
+                "--console=plain",
+                "--no-build-cache"
+            )
             $buildCommand = Join-ProcessArguments -Arguments (@($gradle) + $buildArguments)
             $createArguments = @(
                 "database", "create", $databasePath,
@@ -6324,6 +6445,7 @@ function Invoke-CodeQlLocalOutcome {
                 "LOCAL: input fingerprint $($fingerprintBefore.Fingerprint)"
                 "LOCAL: input files $($fingerprintBefore.FileCount)"
                 "LOCAL: build tasks $($buildTasks -join ', ')"
+                "LOCAL: Kotlin compiler strategy $($script:CodeQlKotlinCompilerStrategy)"
                 "LOCAL: database create alkaa; ensimmainen ajo voi kestaa ja asentaa riippuvuuksia."
             )
             Write-Host "LOCAL WORKTREE: analysoidaan CodeQL $codeQlVersion -bundella ($($buildTasks -join ', '))."
@@ -6376,6 +6498,10 @@ function Invoke-CodeQlLocalOutcome {
                 throw "Paikalliset CodeQL-inputit muuttuivat analyysin aikana; tulosta ei hyvaksyta."
             }
             Add-Content -LiteralPath $ReportPath -Encoding utf8 -Value "== local CodeQL findings ($($summary.FindingCount)) =="
+            Add-Content -LiteralPath $ReportPath -Encoding utf8 -Value @(
+                "LOCAL: production source coverage $($summary.ProductionCoveredCount)/$($summary.ProductionSourceCount)"
+                "LOCAL: extraction diagnostics $($summary.DiagnosticCount)"
+            )
             foreach ($finding in @($summary.Findings)) {
                 Add-Content -LiteralPath $ReportPath -Encoding utf8 -Value ("{0}:{1}: {2}: {3}" -f $finding.Path, $finding.Line, $finding.RuleId, $finding.Message)
             }
@@ -6394,7 +6520,9 @@ function Invoke-CodeQlLocalOutcome {
             return [pscustomobject]@{
                 State = $state
                 ReasonCode = if ($state -eq "CLEAN") { "LOCAL_SCAN_CLEAN" } else { "LOCAL_FINDINGS_PRESENT" }
-                Lines = @("LOCAL WORKTREE: $state - CodeQL CLI analysoi nykyisen tiedostosisallon; inputteja $($fingerprintBefore.FileCount), loydoksia $($summary.FindingCount).")
+                FindingCount = $summary.FindingCount
+                DiagnosticCount = $summary.DiagnosticCount
+                Lines = @("LOCAL WORKTREE: $state - CodeQL CLI varmisti tuotantolahteet $($summary.ProductionCoveredCount)/$($summary.ProductionSourceCount); inputteja $($fingerprintBefore.FileCount), loydoksia $($summary.FindingCount), diagnostiikkoja $($summary.DiagnosticCount).")
             }
         }
         finally {
@@ -6405,6 +6533,8 @@ function Invoke-CodeQlLocalOutcome {
         return [pscustomobject]@{
             State = "ERROR"
             ReasonCode = "LOCAL_ANALYSIS_ERROR"
+            FindingCount = 0
+            DiagnosticCount = 1
             Lines = @("LOCAL WORKTREE: ERROR - $($_.Exception.Message)")
         }
     }
@@ -6500,12 +6630,20 @@ function Invoke-CodeQlCheckCommand {
     $summaryLines | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { Write-Host $_ }
 
     $definition = Get-LockedToolDefinition -Id 'codeql'
+    $findingCount = 0
+    foreach ($outcome in @($remoteOutcome, $localOutcome)) {
+        if ($null -ne $outcome.PSObject.Properties["FindingCount"]) {
+            $findingCount += [int]$outcome.FindingCount
+        }
+    }
     return New-CheckResult `
         -Name "codeql-check" `
         -Report $reportPath `
         -ExitCode $exitCode `
         -State $state `
         -ReasonCode $reasonCode `
+        -FindingCount $findingCount `
+        -DiagnosticCount $(if ($null -ne $localOutcome.PSObject.Properties["DiagnosticCount"]) { [int]$localOutcome.DiagnosticCount } else { 0 }) `
         -Tool "github-cli + codeql-cli" `
         -ToolVersion "gh $((Get-LockedToolDefinition -Id 'github-cli').version); CodeQL $($definition.version)" `
         -Command "remote CodeQL status and alerts + local CodeQL CLI when current files are not remotely covered" `
@@ -6986,7 +7124,7 @@ function Get-CheckPlan {
             return @(
                 "osv-scan",
                 "  - project root: $($Context.Root)",
-                "  - osv-scanner scan source --recursive --allow-no-lockfiles; excludes Android Gradle metadata and generated worktrees/caches: reports/osv.txt",
+                "  - osv-scanner scan source --recursive --allow-no-lockfiles --all-packages; includes gradle/verification-metadata.xml and excludes generated worktrees/caches: reports/osv.txt",
                 "  - raw findings: reports/osv.json",
                 "  - exception-filtered view: reports/osv-filtered.json",
                 "  - uses gradle/osv-scanner.toml when present"
@@ -7000,8 +7138,9 @@ function Get-CheckPlan {
                 "  - network: reads GitHub workflow and alert state; PlanOnly performs no GitHub API or CLI analysis"
                 "  - local scope: current Java/Kotlin and Gradle working-tree inputs"
                 "  - a clean local HEAD already covered by the verified remote SHA is reused"
-                "  - otherwise ql automatically runs the pinned CodeQL CLI with buildTasks from config/android-check.json"
-                "  - exact unchanged inputs reuse a verified local SARIF cache; changing inputs during analysis fails closed"
+                "  - otherwise ql automatically runs the pinned CodeQL CLI with buildTasks from config/android-check.json and -Pkotlin.compiler.execution.strategy=$script:CodeQlKotlinCompilerStrategy"
+                "  - every expected src/main Java/Kotlin file must be extracted; incomplete SARIF coverage fails closed"
+                "  - exact unchanged inputs reuse a coverage-verified local SARIF cache; changing inputs during analysis fails closed"
                 "  - the first local run automatically installs the SHA-256-pinned CodeQL bundle; no results are uploaded"
                 "  - local CLI use requires verified remote CodeQL, a public GitHub repository, or ANDROID_CHECK_CODEQL_LICENSED_USE=1"
                 "  - reports: reports/codeql.txt and reports/codeql.sarif"
@@ -7107,7 +7246,13 @@ function Write-CheckSummary {
             continue
         }
         $status = if ($result.State -eq "CLEAN" -and $result.AdvisoryCount -gt 0) {
-            "WARNINGS ($($result.AdvisoryCount))"
+            if ($result.Name -eq "mobsfscan") {
+                $advisoryLabel = if ($result.AdvisoryCount -eq 1) { "informational advisory" } else { "informational advisories" }
+                "CLEAN ($($result.AdvisoryCount) $advisoryLabel)"
+            }
+            else {
+                "WARNINGS ($($result.AdvisoryCount))"
+            }
         }
         else {
             $result.State

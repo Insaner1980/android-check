@@ -200,6 +200,37 @@ try {
             Assert-Equal $case.Advisories $summary.AdvisoryCount "MobSF INFO -ryhmän advisory-määrä epäonnistui tilassa $($case.Name)."
         }
     }
+
+    $summaryContext = [pscustomobject]@{
+        Root = $tempRoot
+        ReportsDir = $tempRoot
+        Config = [pscustomobject]@{ Name = "summary-fixture" }
+    }
+    $mobSfResult = [pscustomobject]@{
+        Name = "mobsfscan"
+        State = "CLEAN"
+        Required = $true
+        AdvisoryCount = 5
+        Detail = ""
+        Report = Join-Path $tempRoot "mobsfscan.txt"
+    }
+    $osvResult = [pscustomobject]@{
+        Name = "osv-scanner"
+        State = "CLEAN"
+        Required = $true
+        AdvisoryCount = 1
+        Detail = ""
+        Report = Join-Path $tempRoot "osv-scanner.txt"
+    }
+
+    $summaryOutput = & $androidModule {
+        param($Context, $Results)
+        Write-CheckSummary -Context $Context -Command "android-check" -Results $Results
+    } $summaryContext @($mobSfResult, $osvResult) 6>&1
+
+    $summaryText = @($summaryOutput | ForEach-Object { [string]$_ }) -join "`n"
+    Assert-True ($summaryText -match 'mobsfscan: CLEAN \(5 informational advisories\)') "MobSF INFO -ryhmät pitää näyttää informatiivisina, ei varoituksina."
+    Assert-True ($summaryText -match 'osv-scanner: WARNINGS \(1\)') "Muiden työkalujen advisory-poikkeusten pitää säilyä varoituksina."
 }
 finally {
     if (Test-Path -LiteralPath $tempRoot) {

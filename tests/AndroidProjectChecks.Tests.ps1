@@ -120,6 +120,7 @@ $dependencyCommandStart = $moduleSource.IndexOf("function Invoke-DependencyCheck
 Assert-True ($owaspStart -ge 0 -and $dependencyCommandStart -gt $owaspStart) "Invoke-OwaspDependencyCheck-lohkoa ei loytynyt."
 $owaspSource = $moduleSource.Substring($owaspStart, $dependencyCommandStart - $owaspStart)
 Assert-True ($owaspSource -match "NVD_API_KEY") "NVD_API_KEY pitää rajata OWASP dependency-check -ajon ympäristöön."
+Assert-True ($owaspSource -match '\$envMap\["NVD_API_KEY"\]\s*=\s*\$null') "Avaimeton OWASP-ajo ei saa välittää tyhjää NVD_API_KEY-arvoa."
 
 $tempRootBase = [System.IO.Path]::GetTempPath()
 $maskedNvdRoot = Join-Path $tempRootBase "android-check-mask-nvd-$([guid]::NewGuid().ToString('N'))"
@@ -205,6 +206,23 @@ try {
     Assert-True ($null -ne $owaspManifestResult) "OWASP-tulos puuttuu dependency-check-ajon manifestista."
     Assert-True (@($owaspManifestResult.scope) -contains "Gradle task: :app:dependencyCheckAnalyze") "OWASP-manifestin taskikattavuus puuttuu."
     Assert-True (@($owaspManifestResult.scope) -contains "Gradle configuration: debugRuntimeClasspath") "OWASP-manifestin konfiguraatiokattavuus puuttuu."
+
+    Set-Content -LiteralPath (Join-Path $existingDependencyCheckDbRoot "gradlew.bat") -Encoding ascii -Value @(
+        '@echo off',
+        'echo %* | findstr /c:"dependencyCheckAnalyze" >nul',
+        'if %errorlevel%==0 (',
+        '  mkdir "%~dp0reports" 2>nul',
+        '  echo {"dependencies":[{"fileName":"vulnerable.jar","packages":[{"id":"pkg:maven/example/vulnerable@1.0"}],"vulnerabilities":[{"name":"CVE-2099-0001"}]}]}>"%~dp0reports\dependency-check-report.json"',
+        '  exit /b 1',
+        ')',
+        'exit /b 0'
+    )
+    Invoke-AndroidProjectCheck -Command "dependency-check" -Root $existingDependencyCheckDbRoot 6>&1 | Out-Null
+    $findingDependencyCheckLatest = Get-Content -Raw -LiteralPath (Join-Path $existingDependencyCheckDbRoot "reports\latest.json") | ConvertFrom-Json
+    $findingDependencyCheckManifest = Get-Content -Raw -LiteralPath (Join-Path $existingDependencyCheckDbRoot "reports\$($findingDependencyCheckLatest.relativeRunPath)\manifest.json") | ConvertFrom-Json
+    $findingOwaspResult = @($findingDependencyCheckManifest.results | Where-Object { $_.name -eq "owasp dependency-check" }) | Select-Object -First 1
+    Assert-Equal "FINDINGS" $findingOwaspResult.state "Kelvollista OWASP-loydosraporttia ei saa luokitella tekniseksi virheeksi."
+    Assert-Equal 1 $findingOwaspResult.findingCount "OWASP-manifestin pitaa kirjata loydospakettien maara."
 
     Set-Content -LiteralPath (Join-Path $existingDependencyCheckDbRoot "gradlew.bat") -Encoding ascii -Value @(
         '@echo off',

@@ -37,6 +37,7 @@ try {
     Assert-True ($planText -match [regex]::Escape($tempRoot)) "OSV-suunnitelma ei kerro ratkaistua projektijuurta."
     Assert-True ($planText -match [regex]::Escape("reports/osv.json")) "OSV-suunnitelma ei kerro raakaa JSON-raporttia."
     Assert-True ($planText -match [regex]::Escape("reports/osv-filtered.json")) "OSV-suunnitelma ei kerro suodatettua JSON-raporttia."
+    Assert-True ($planText -match [regex]::Escape("gradle/verification-metadata.xml")) "OSV-suunnitelma ei kerro Android-riippuvuusmetadatan kattavuutta."
 
     function Invoke-OsvFixtureCase {
         param(
@@ -88,13 +89,16 @@ try {
                 if ($Arguments -notcontains "--allow-no-lockfiles") {
                     throw "fixture --allow-no-lockfiles missing"
                 }
+                if ($Arguments -notcontains "--all-packages") {
+                    throw "fixture --all-packages missing"
+                }
                 $exclusions = for ($index = 0; $index -lt $Arguments.Count - 1; $index++) {
                     if ($Arguments[$index] -eq "--experimental-exclude") {
                         [string]$Arguments[$index + 1]
                     }
                 }
-                if ($exclusions -notcontains "gradle") {
-                    throw "fixture Gradle metadata directory exclusion missing"
+                if ($exclusions -contains "gradle") {
+                    throw "fixture Gradle metadata directory must be scanned"
                 }
                 New-Item -ItemType Directory -Force -Path $Context.ReportsDir | Out-Null
                 Set-Content -LiteralPath $ReportPath -Encoding utf8 -Value "fixture"
@@ -116,6 +120,14 @@ try {
                     }
                     "null-results-clean" {
                         Set-Content -LiteralPath $fixtureJsonPath -Encoding utf8 -Value '{"results":null}'
+                        return [pscustomobject]@{ ExitCode = 0; FilteredCount = 0; TimedOut = $false }
+                    }
+                    "buildscript-only-clean" {
+                        Set-Content -LiteralPath $fixtureJsonPath -Encoding utf8 -Value '{"results":[{"source":{"path":"buildscript-gradle.lockfile","type":"lockfile"},"packages":[{"package":{"name":"fixture:plugin","version":"1.0.0","ecosystem":"Maven"}}]}]}'
+                        return [pscustomobject]@{ ExitCode = 0; FilteredCount = 0; TimedOut = $false }
+                    }
+                    "covered-clean" {
+                        Set-Content -LiteralPath $fixtureJsonPath -Encoding utf8 -Value '{"results":[{"source":{"path":"gradle/verification-metadata.xml","type":"lockfile"},"packages":[{"package":{"name":"fixture:runtime","version":"1.0.0","ecosystem":"Maven"}},{"package":{"name":"fixture:transitive","version":"2.0.0","ecosystem":"Maven"}}]}]}'
                         return [pscustomobject]@{ ExitCode = 0; FilteredCount = 0; TimedOut = $false }
                     }
                     "exit1-no-json" {
@@ -150,14 +162,24 @@ try {
     $findingResult = Invoke-OsvFixtureCase -Case "exit0-findings" -Context $context -Module $androidModule
     Assert-Equal "FINDINGS" $findingResult.State "Validin OSV-JSONin löydökset eivät saa muuttua CLEAN-tulokseksi native exit 0:lla."
     Assert-Equal 1 $findingResult.ExitCode "OSV-JSON-löydöksen semanttisen exit-koodin pitää olla 1."
+    Assert-Equal 1 $findingResult.FindingCount "OSV-löydösten määrän pitää välittyä koneelliseen tulokseen."
 
     $inconsistentResult = Invoke-OsvFixtureCase -Case "exit1-empty" -Context $context -Module $androidModule
     Assert-Equal "ERROR" $inconsistentResult.State "OSV exit 1 ja tyhjä validi JSON pitää tulkita ristiriitaiseksi virheeksi."
     Assert-Equal 2 $inconsistentResult.ExitCode "Ristiriitaisen OSV-tuloksen semanttisen exit-koodin pitää olla 2."
 
     $nullResultsResult = Invoke-OsvFixtureCase -Case "null-results-clean" -Context $context -Module $androidModule
-    Assert-Equal "CLEAN" $nullResultsResult.State "OSV:n validi results:null no-lockfile -raportti pitää tulkita tyhjäksi tulosjoukoksi."
-    Assert-Equal 0 $nullResultsResult.ExitCode "OSV:n no-lockfile-tilan pitää palauttaa exit 0."
+    Assert-Equal "ERROR" $nullResultsResult.State "OSV:n tyhjä no-lockfile-raportti ei saa muuttua CLEAN-tulokseksi."
+    Assert-Equal "COVERAGE_INCOMPLETE" $nullResultsResult.ReasonCode "Tyhjän OSV-raportin pitää kertoa puutteellisesta kattavuudesta."
+
+    $buildscriptOnlyResult = Invoke-OsvFixtureCase -Case "buildscript-only-clean" -Context $context -Module $androidModule
+    Assert-Equal "ERROR" $buildscriptOnlyResult.State "Pelkkä buildscript-lukitus ei saa todistaa Android-sovelluksen riippuvuuksia puhtaiksi."
+    Assert-Equal "COVERAGE_INCOMPLETE" $buildscriptOnlyResult.ReasonCode "Puuttuvan Android-riippuvuusmetadatan pitää näkyä kattavuusvirheenä."
+
+    $coveredCleanResult = Invoke-OsvFixtureCase -Case "covered-clean" -Context $context -Module $androidModule
+    Assert-Equal "CLEAN" $coveredCleanResult.State "OSV-ajon pitää olla CLEAN, kun Android-riippuvuusmetadata skannattiin ilman löydöksiä."
+    $coveredCleanReport = Get-Content -Raw -LiteralPath (Join-Path $context.ReportsDir "osv.txt")
+    Assert-True ($coveredCleanReport.Contains("Poikkeuksettomat skannatut paketit: 2")) "OSV-raportti ei kerro skannattujen pakettien kokonaismäärää."
 
     $packageOverrideResult = Invoke-OsvFixtureCase -Case "package-override-hidden" -Context $context -Module $androidModule
     Assert-Equal "FINDINGS" $packageOverrideResult.State "PackageOverrides ei saa muuttaa raakaskannin löydöstä CLEAN-tilaksi."
