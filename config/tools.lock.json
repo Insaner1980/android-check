@@ -19,7 +19,7 @@
       "id": "semgrep",
       "version": "1.171.0",
       "commands": ["semgrep"],
-      "versionArguments": ["--version"],
+      "versionArguments": ["--legacy", "--version"],
       "localExecutable": "semgrep.exe",
       "source": "https://pypi.org/project/semgrep/1.171.0/"
     },

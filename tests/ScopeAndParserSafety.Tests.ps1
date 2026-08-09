@@ -263,6 +263,17 @@ detektComposeRules = "0.6.3"
     Assert-True ($mobSfPaths -contains "build-logic/src/main") "MobSF ei kata manifestissa ilmoitetun included buildin lähteitä."
     Assert-True ($mobSfPaths -notcontains "mobile app/src/benchmark") "MobSF ei saa laajentaa kattavuutta manifestin ulkopuoliseen source setiin."
 
+    $exceptionRegistryPath = Join-Path $tempRoot "config\check-exceptions.json"
+    Set-Content -LiteralPath $exceptionRegistryPath -Encoding utf8 -Value @'
+{"schemaVersion":1,"exceptions":[{"id":"fixture-mobsf","tool":"mobsfscan","rule":"android_task_hijacking2","findingPath":"mobile app/src/main/AndroidManifest.xml"}]}
+'@
+    $context.Config | Add-Member -NotePropertyName ExceptionRegistryPath -NotePropertyValue $exceptionRegistryPath
+    $mobSfPlan = & $androidModule { param($Context) Get-CheckPlan -Command "mobsf-scan" -Context $Context } $context
+    $mobSfPlanText = $mobSfPlan -join "`n"
+    Assert-True ($mobSfPlanText -match [regex]::Escape("fixture-mobsf")) "MobSF-suunnitelma ei nimea kaytettavaa poikkeusta."
+    Assert-True ($mobSfPlanText -match [regex]::Escape("android_task_hijacking2")) "MobSF-suunnitelma ei rajaa poikkeusta yhteen saantoon."
+    Assert-True ($mobSfPlanText -match [regex]::Escape("mobile app/src/main/AndroidManifest.xml")) "MobSF-suunnitelma ei kerro poikkeuksen tarkkaa findingPath-polkua."
+
     $undeclaredRoot = Join-Path $tempRoot "undeclared source app"
     foreach ($path in @(
         (Join-Path $undeclaredRoot "src\main\kotlin"),

@@ -108,6 +108,12 @@ try {
         LintTasks = @(":app:lintDebug")
         FullLintTasks = @(":app:lintDebug", ":app:lintRelease")
     }
+    $lintPlan = & $module {
+        param($Context)
+        Get-CheckPlan -Command "lint-check" -Context $Context
+    } $context
+    Assert-True (($lintPlan -join "`n") -match [regex]::Escape("reports/input-state.txt")) "lint-check-suunnitelma ei kerro syotesormenjalkiraportista."
+
     $lintExecution = & $module {
         param($Context)
 

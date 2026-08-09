@@ -48,6 +48,7 @@ try {
             KtlintTasks = @(":app:ktlintCheck")
             DetektTask = ":app:detekt"
             DetektTasks = @(":app:detekt")
+            KtlintReportFormat = "detekt-checkstyle"
         }
     }
 
@@ -114,45 +115,50 @@ Analysis failed with 28 issues.
     Assert-Equal "ERROR" $classification.Technical.State "Dependency verification -virhe luokiteltiin löydökseksi."
     Assert-Equal "ERROR" $classification.InvalidConfig.State "Virheellinen Detekt-konfiguraatio luokiteltiin löydökseksi."
 
+    $plan = & $module {
+        param($Context)
+        Get-CheckPlan -Command "compose-rules" -Context $Context
+    } $context
+    $planText = $plan -join "`n"
+    Assert-True ($planText -match [regex]::Escape(":app:ktlintCheck")) "Compose Rules -suunnitelma ei kerro ktlint-tehtävää."
+    Assert-True ($planText -match [regex]::Escape(":app:detekt")) "Compose Rules -suunnitelma ei kerro Detekt-tehtävää."
+    Assert-True ($planText -match [regex]::Escape("reports/compose-rules-gradle.txt")) "Compose Rules -suunnitelma ei kerro yhteistä Gradle-snapshotia."
+    Assert-True ($planText -match "no dependency or plugin changes") "Compose Rules -suunnitelma ei rajaa riippuvuus- ja pluginimuutoksia pois."
+
     $execution = & $module {
         param($Context)
 
-        $script:composeRulesTaskCalls = [System.Collections.Generic.List[string]]::new()
-        function Invoke-SharedGradleTaskReports {
-            throw "compose-rules käytti virheellisesti yhdistettyä Gradle-ajoa."
-        }
-        function Invoke-GradleTaskReport {
-            param(
-                $Context,
-                $Task,
-                $ReportName,
-                $Title,
-                $ExtraArguments,
-                $Environment,
-                $LintFindingPolicy,
-                $StaticAnalysisFindingPolicy
-            )
+        $script:composeRulesProcessCalls = 0
+        $script:composeRulesArguments = @()
+        function Invoke-ManagedProcess {
+            param($Executable, $Arguments, $WorkingDirectory, $Environment, $TimeoutSeconds, $StandardInput)
 
-            $script:composeRulesTaskCalls.Add((@($Task) -join " "))
-            $reportPath = Join-Path $Context.ReportsDir $ReportName
-            Set-Content -LiteralPath $reportPath -Encoding utf8 -Value "$Title fixture"
+            $script:composeRulesProcessCalls++
+            $script:composeRulesArguments = @($Arguments)
+            $ktlintReportDirectory = Join-Path $WorkingDirectory "app\build\reports\ktlint"
+            $detektReportDirectory = Join-Path $WorkingDirectory "app\build\reports\detekt"
+            New-Item -ItemType Directory -Force -Path $ktlintReportDirectory, $detektReportDirectory | Out-Null
+            Set-Content -LiteralPath (Join-Path $ktlintReportDirectory "ktlintCheck.xml") -Encoding utf8 -Value '<?xml version="1.0" encoding="UTF-8"?><checkstyle version="4.3"></checkstyle>'
+            Set-Content -LiteralPath (Join-Path $detektReportDirectory "detekt.xml") -Encoding utf8 -Value '<?xml version="1.0" encoding="UTF-8"?><checkstyle version="4.3"></checkstyle>'
             return [pscustomobject]@{
-                Name = $Title
-                State = "CLEAN"
-                Report = $reportPath
+                ExitCode = 0
+                TimedOut = $false
+                StandardOutput = "fixture Gradle success"
+                StandardError = ""
             }
         }
 
         $results = @(Invoke-ComposeRulesCommand -Context $Context)
         return [pscustomobject]@{
-            Calls = @($script:composeRulesTaskCalls)
+            ProcessCalls = $script:composeRulesProcessCalls
+            Arguments = @($script:composeRulesArguments)
             Results = @($results)
         }
     } $context
 
-    Assert-Equal 2 $execution.Calls.Count "Compose Rules ei ajanut ktlintia ja Detektiä erillisinä tehtävinä."
-    Assert-True ($execution.Calls -contains ":app:ktlintCheck") "Compose Rules ei ajanut ktlint-tehtävää."
-    Assert-True ($execution.Calls -contains ":app:detekt") "Compose Rules ei ajanut Detekt-tehtävää."
+    Assert-Equal 1 $execution.ProcessCalls "Compose Rules ei ajanut ktlintia ja Detektiä samassa Gradle-snapshotissa."
+    Assert-True ($execution.Arguments -contains ":app:ktlintCheck") "Compose Rules ei ajanut ktlint-tehtävää. Arguments: $($execution.Arguments -join ' | ')"
+    Assert-True ($execution.Arguments -contains ":app:detekt") "Compose Rules ei ajanut Detekt-tehtävää. Arguments: $($execution.Arguments -join ' | ')"
     Assert-Equal 2 $execution.Results.Count "Compose Rules ei palauttanut kahta erillistä tulosta."
     Assert-True (Test-Path -LiteralPath (Join-Path $reportsDirectory "compose-rules-gradle.txt")) "Compose Rules -yhteenvetoraportti puuttuu."
 

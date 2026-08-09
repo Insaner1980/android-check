@@ -2422,7 +2422,8 @@ function New-JsonScanSummary {
         [Parameter(Mandatory)][bool]$Valid,
         [Parameter(Mandatory)][int]$FindingCount,
         [Parameter(Mandatory)][int]$ErrorCount,
-        [int]$SuppressedCount = 0
+        [int]$SuppressedCount = 0,
+        [int]$AdvisoryCount = 0
     )
 
     return [pscustomobject]@{
@@ -2431,6 +2432,7 @@ function New-JsonScanSummary {
         RawFindingCount = $FindingCount + $SuppressedCount
         ErrorCount = $ErrorCount
         SuppressedCount = $SuppressedCount
+        AdvisoryCount = $AdvisoryCount
     }
 }
 
@@ -2572,9 +2574,13 @@ function Invoke-SemgrepScan {
         $args += @(
             "--no-git-ignore",
             "--exclude", ".git",
-            "--exclude", ".gradle/android-check-tools",
-            "--exclude", ".gradle/android-check-runtime",
-            "--exclude", "reports/.staging",
+            "--exclude", ".gradle",
+            "--exclude", "build",
+            "--exclude", "reports",
+            "--exclude", ".superpowers",
+            "--exclude", "gradle/verification-metadata.xml",
+            "--exclude", "dependency-check-data",
+            "--exclude", ".deepsec/data",
             "--exclude", ".deepsec/node_modules",
             "--exclude", "node_modules"
         )
@@ -2628,8 +2634,8 @@ function Invoke-SemgrepScan {
     }
     if ($ComprehensiveSecretScope) {
         Add-Content -LiteralPath $reportPath -Encoding utf8 -Value @(
-            "Scope: Git-ignored source included; Semgrep-unsupported binaries are covered by Gitleaks and TruffleHog"
-            "Excluded: .git filesystem metadata, active scanner runtime/staging, and third-party node_modules trees"
+            "Scope: Git-ignored project source included; Semgrep-unsupported source binaries and archives are covered by Gitleaks and TruffleHog"
+            "Excluded: $(Get-SecretScanExclusionSummary)"
         )
     }
     if ($null -eq $processResult) {
@@ -3237,11 +3243,12 @@ function Get-OsvJsonSummary {
         throw "OSV JSON -raportista puuttuu results-kentta: $JsonPath"
     }
 
-    $resultCount = @($json.results).Count
+    $results = if ($null -eq $json.results) { @() } else { @($json.results) }
+    $resultCount = $results.Count
     $packageCount = 0
     $findingCount = 0
 
-    foreach ($result in @($json.results)) {
+    foreach ($result in $results) {
         foreach ($package in @($result.packages)) {
             $packageCount++
             $groups = @($package.groups)
@@ -3273,7 +3280,8 @@ function Get-OsvFindingRecords {
     }
 
     $records = [System.Collections.Generic.List[object]]::new()
-    foreach ($result in @($json.results)) {
+    $results = if ($null -eq $json.results) { @() } else { @($json.results) }
+    foreach ($result in $results) {
         $sourcePath = "<unknown-source>"
         if (
             $null -ne $result -and
@@ -3903,9 +3911,11 @@ function Invoke-OsvScanCommand {
         "scan",
         "source",
         "--recursive",
+        "--allow-no-lockfiles",
         "--experimental-exclude", ".worktrees",
         "--experimental-exclude", ".deepsec",
         "--experimental-exclude", "caches",
+        "--experimental-exclude", "gradle",
         "--format", "json",
         "--verbosity", "error"
     )
@@ -4257,16 +4267,20 @@ function Resolve-PmdExecutable {
 function Get-SecretScanExcludePatterns {
     return @(
         "(^|[\\/])\.git([\\/]|$)",
-        "(^|[\\/])\.gradle[\\/]android-check-tools([\\/]|$)",
-        "(^|[\\/])\.gradle[\\/]android-check-runtime([\\/]|$)",
-        "(^|[\\/])reports[\\/]\.staging([\\/]|$)",
+        "(^|[\\/])\.gradle([\\/]|$)",
+        "(^|[\\/])build([\\/]|$)",
+        "(^|[\\/])reports([\\/]|$)",
+        "(^|[\\/])\.superpowers([\\/]|$)",
+        "(^|[\\/])gradle[\\/]verification-metadata\.xml$",
+        "(^|[\\/])dependency-check-data([\\/]|$)",
+        "(^|[\\/])\.deepsec[\\/]data([\\/]|$)",
         "(^|[\\/])\.deepsec[\\/]node_modules([\\/]|$)",
         "(^|[\\/])node_modules([\\/]|$)"
     )
 }
 
 function Get-SecretScanExclusionSummary {
-    return ".git filesystem metadata (covered by Git history), active scanner runtime/staging, and third-party node_modules trees"
+    return ".git metadata (covered by Git history), generated Gradle/build trees, Gradle verification metadata, local SDD artifacts, scanner runtime/data/reports, and third-party node_modules trees"
 }
 
 function New-SecretScanSupportFiles {
@@ -4367,7 +4381,7 @@ function Invoke-GitleaksScan {
 
         Set-Content -LiteralPath $jsonPath -Encoding utf8 -Value (ConvertTo-Json -InputObject @($safeFindings) -Depth 6)
         Add-Content -LiteralPath $reportPath -Encoding utf8 -Value @(
-            "Scope: project working tree, including ignored/generated files and archives (depth 2)"
+            "Scope: project working tree, including non-generated ignored files and source archives (depth 2)"
             "Excluded: $(Get-SecretScanExclusionSummary)"
             "State source: sanitized Gitleaks JSON"
             "Findings: $($safeFindings.Count)"
@@ -4614,7 +4628,7 @@ function Invoke-TruffleHogScan {
         Set-Content -LiteralPath $jsonPath -Encoding utf8 -Value $safeJsonLines
 
         Add-Content -LiteralPath $reportPath -Encoding utf8 -Value @(
-            "Scope: project working tree, including ignored/generated files, binaries, and archives"
+            "Scope: project working tree, including non-generated ignored files, source binaries, and archives"
             "Excluded: $(Get-SecretScanExclusionSummary)"
             "State source: sanitized TruffleHog JSONL"
             "Findings: $($safeFindings.Count)"
@@ -5091,11 +5105,25 @@ function Get-MobSfJsonSummary {
         $errors = @($data.errors)
         $findingCount = 0
         $suppressedCount = 0
+        $advisoryCount = 0
         foreach ($resultProperty in @($data.results.PSObject.Properties)) {
                 if (
                     [string]::IsNullOrWhiteSpace([string]$resultProperty.Name) -or
                     $null -eq $resultProperty.Value -or
-                    $resultProperty.Value -isnot [pscustomobject] -or
+                    $resultProperty.Value -isnot [pscustomobject]
+                ) {
+                    throw "MOBSF_OUTPUT_INVALID"
+                }
+                $metadataProperty = $resultProperty.Value.PSObject.Properties["metadata"]
+                if (
+                    $null -ne $metadataProperty -and
+                    $metadataProperty.Value -is [pscustomobject] -and
+                    [string]$metadataProperty.Value.severity -eq "INFO"
+                ) {
+                    $advisoryCount++
+                    continue
+                }
+                if (
                     $resultProperty.Value.PSObject.Properties.Name -notcontains "files" -or
                     $resultProperty.Value.files -isnot [System.Array] -or
                     @($resultProperty.Value.files).Count -eq 0
@@ -5149,7 +5177,7 @@ function Get-MobSfJsonSummary {
                     $findingCount++
                 }
         }
-        return New-JsonScanSummary -Valid $true -FindingCount $findingCount -ErrorCount $errors.Count -SuppressedCount $suppressedCount
+        return New-JsonScanSummary -Valid $true -FindingCount $findingCount -ErrorCount $errors.Count -SuppressedCount $suppressedCount -AdvisoryCount $advisoryCount
     }
     catch {
         return New-JsonScanSummary -Valid $false -FindingCount 0 -ErrorCount 1
@@ -5161,6 +5189,21 @@ function Invoke-MobSfScanCommand {
 
     try {
         $toolExecutable = Resolve-LockedToolExecutable -Id 'mobsfscan'
+        $invokeExecutable = $toolExecutable
+        $invokePrefixArguments = @()
+        if ($IsWindows) {
+            $semgrepExecutable = Resolve-LockedToolExecutable -Id 'semgrep'
+            $mobSfPython = Join-Path (Split-Path -Parent $toolExecutable) 'venv\Scripts\python.exe'
+            $mobSfLauncher = Join-Path $PSScriptRoot 'Invoke-MobSfScan.py'
+            if (-not (Test-Path -LiteralPath $mobSfPython -PathType Leaf)) {
+                throw "TOOL_MISSING: mobsfscan Windows runtime is missing venv\Scripts\python.exe."
+            }
+            if (-not (Test-Path -LiteralPath $mobSfLauncher -PathType Leaf)) {
+                throw "TOOL_MISSING: mobsfscan Windows launcher is missing."
+            }
+            $invokeExecutable = $mobSfPython
+            $invokePrefixArguments = @($mobSfLauncher, (Split-Path -Parent $semgrepExecutable))
+        }
     }
     catch {
         return New-SkipResult -Context $Context -Name "mobsfscan" -ReportName "mobsfscan.txt" -Reason $_.Exception.Message -InstallCommand "tools\Install-AndroidCheckTools.ps1 -PlanOnly"
@@ -5177,7 +5220,7 @@ function Invoke-MobSfScanCommand {
     }
     $args += @("--output", $jsonPath)
     $args += $scanPaths
-    $code = Invoke-NativeReport -Executable $toolExecutable -Arguments $args -WorkingDirectory $Context.Root -ReportPath $reportPath -Title "mobsfscan" -Context $Context
+    $code = Invoke-NativeReport -Executable $invokeExecutable -Arguments (@($invokePrefixArguments) + @($args)) -WorkingDirectory $Context.Root -ReportPath $reportPath -Title "mobsfscan" -Context $Context
     $exceptions = @()
     if (Test-Path -LiteralPath $Context.Config.ExceptionRegistryPath -PathType Leaf) {
         $registry = Get-Content -Raw -LiteralPath $Context.Config.ExceptionRegistryPath -Encoding utf8 | ConvertFrom-Json -ErrorAction Stop
@@ -5200,6 +5243,7 @@ function Invoke-MobSfScanCommand {
         "Raw finding groups: $($mobSfSummary.RawFindingCount)"
         "Blocking finding groups: $($mobSfSummary.FindingCount)"
         "Suppressed finding groups by exact exception: $($mobSfSummary.SuppressedCount)"
+        "Informational advisory groups: $($mobSfSummary.AdvisoryCount)"
         "Errors: $($mobSfSummary.ErrorCount)"
     )
     Add-Content -LiteralPath $reportPath -Encoding utf8 -Value "Scan paths: $($scanPaths -join ', ')"
@@ -5208,7 +5252,8 @@ function Invoke-MobSfScanCommand {
         -Name "mobsfscan" `
         -Report $reportPath `
         -ExitCode $code `
-        -AdvisoryCount $mobSfSummary.SuppressedCount `
+        -AdvisoryCount $mobSfSummary.AdvisoryCount `
+        -SuppressionCount $mobSfSummary.SuppressedCount `
         -Scope $scanPaths
 }
 
@@ -5511,6 +5556,11 @@ function Invoke-PmdCheckCommand {
         kotlin = @(Get-PmdLanguageSourceDirectories -Context $Context -Language "kotlin")
         java = @(Get-PmdLanguageSourceDirectories -Context $Context -Language "java")
     }
+    $scope = @(
+        (@($languageDirectories.kotlin) + @($languageDirectories.java)) |
+            ForEach-Object { ([string]$_).Replace('\', '/') } |
+            Sort-Object -Unique
+    )
     if ($languageDirectories.kotlin.Count -eq 0 -and $languageDirectories.java.Count -eq 0) {
         return New-SkipResult -Context $Context -Name "PMD CPD" -ReportName "pmd-cpd.txt" -Reason "Kotlin/Java-lahdetiedostoja ei loytynyt sovellusmoduuleista." -InstallCommand "Tarkista sovellusmoduulien src/*/java- ja src/*/kotlin-polut."
     }
@@ -5555,12 +5605,12 @@ function Invoke-PmdCheckCommand {
 
     Add-Content -LiteralPath $reportPath -Encoding utf8 -Value "Minimum tokens: $minimumTokens"
     if ($overallCode -eq 4) {
-        return New-CheckResult -Name "PMD CPD" -Report $reportPath -ExitCode 4 -State "FINDINGS" -ReasonCode "FINDINGS_PRESENT"
+        return New-CheckResult -Name "PMD CPD" -Report $reportPath -ExitCode 4 -State "FINDINGS" -ReasonCode "FINDINGS_PRESENT" -Scope $scope
     }
     if ($overallCode -ne 0) {
-        return New-CheckResult -Name "PMD CPD" -Report $reportPath -ExitCode $overallCode -State "ERROR" -ReasonCode "TOOL_ERROR"
+        return New-CheckResult -Name "PMD CPD" -Report $reportPath -ExitCode $overallCode -State "ERROR" -ReasonCode "TOOL_ERROR" -Scope $scope
     }
-    return New-CheckResult -Name "PMD CPD" -Report $reportPath -ExitCode 0 -State "CLEAN" -ReasonCode "CLEAN"
+    return New-CheckResult -Name "PMD CPD" -Report $reportPath -ExitCode 0 -State "CLEAN" -ReasonCode "CLEAN" -Scope $scope
 }
 
 function Invoke-ComposeStabilityCommand {
@@ -5660,6 +5710,18 @@ function Invoke-ComposeRulesCommand {
     }
     else {
         @($Context.Config.DetektTask)
+    }
+
+    if ($hasKtlintRules -and $hasDetektRules) {
+        return Invoke-SharedGradleTaskReports `
+            -Context $Context `
+            -Task (@($ktlintTasks) + @($detektTasks)) `
+            -Views @(
+                [pscustomobject]@{ ReportName = "compose-rules-ktlint.txt"; Title = "compose-rules ktlint"; Kind = "Ktlint"; Tasks = @($ktlintTasks) }
+                [pscustomobject]@{ ReportName = "compose-rules-detekt.txt"; Title = "compose-rules detekt"; Kind = "Detekt"; Tasks = @($detektTasks) }
+            ) `
+            -SnapshotReportName "compose-rules-gradle.txt" `
+            -SnapshotTitle "compose-rules ktlint + detekt"
     }
 
     $ktlintResult = if ($hasKtlintRules) {
@@ -6813,7 +6875,8 @@ function Get-CheckPlan {
                 "  - mode: $(if ($Full) { 'full' } else { 'default' }); execution: $(if ($Fresh) { 'fresh (--rerun-tasks --no-build-cache)' } else { 'incremental/cache-aware' })",
                 "  - ktlint tasks: $($Context.Config.KtlintTasks -join ', ') -> reports/ktlint.txt",
                 "  - detekt tasks: $($Context.Config.DetektTasks -join ', ') -> reports/detekt.txt",
-                "  - android lint tasks: $($lintTasks -join ', ') -> reports/lint.txt"
+                "  - android lint tasks: $($lintTasks -join ', ') -> reports/lint.txt",
+                "  - input fingerprint: reports/input-state.txt"
             )
         }
         "build-check" {
@@ -6823,7 +6886,8 @@ function Get-CheckPlan {
             return @("test-check", "  - tasks: $($Context.Config.TestTasks -join ', ')", "  - report: reports/test.txt", "  - connected/device tests are not run implicitly")
         }
         "android-check" {
-            return @("android-check", "  - project semgrep: reports/security-android-semgrep.txt", "  - mobsfscan: reports/mobsfscan.txt", "  - DeepSec is not included; run ds with explicit approval")
+            $semgrepConfig = ([string]$Context.Config.SemgrepConfig) -replace '\\', '/'
+            return @("android-check", "  - project semgrep config: $semgrepConfig -> reports/security-android-semgrep.txt", "  - mobsfscan: reports/mobsfscan.txt", "  - DeepSec is not included; run ds with explicit approval")
         }
         "dependency-check" {
             $verification = if ($InitVerification) { "gradle verification init" } else { "gradle dependency verification" }
@@ -6854,19 +6918,20 @@ function Get-CheckPlan {
                 "  - ${verification}: reports/dependency-verification.txt"
                 "  - osv-scanner: reports/osv.txt (uses gradle/osv-scanner.toml when present)"
                 "  - OWASP aggregate tasks: $owaspTasks"
-                "  - owasp dependency-check: reports/security-deps.txt"
+                "  - owasp dependency-check: reports/security-deps.txt (timeout $script:OwaspTimeoutSeconds seconds)"
             )
         }
         "secret-scan" {
             $lines = @(
                 "secret-scan"
-                "  - scope: comprehensive working tree + all reachable Git history by default"
-                "  - gitleaks working tree (ignored/generated files, archive depth 2, decode depth 2): reports/gitleaks.txt"
+                "  - scope: project working tree + all reachable Git history by default"
+                "  - gitleaks working tree (non-generated ignored files, archive depth 2, decode depth 2): reports/gitleaks.txt"
                 "  - trufflehog filesystem (binaries and archives included): reports/trufflehog.txt"
                 "  - semgrep secrets (Git-ignored source included): reports/semgrep-secrets.txt"
                 "  - gitleaks history (--all, archive depth 2, decode depth 2): reports/gitleaks-history.txt"
                 "  - trufflehog history (local Git, binaries and archives included, verification disabled): reports/trufflehog-history.txt"
-                "  - excluded only: .git filesystem metadata (covered by history), active scanner runtime/staging, third-party node_modules"
+                "  - reports are redacted: secret values and Raw fields are never published"
+                "  - excluded only: $(Get-SecretScanExclusionSummary)"
             )
             return $lines
         }
@@ -6899,21 +6964,39 @@ function Get-CheckPlan {
         }
         "mobsf-scan" {
             $scanPaths = @(Get-MobSfScanPaths -Context $Context)
-            return @(
+            $lines = @(
                 "mobsf-scan"
                 "  - scope: $($scanPaths -join ', ')"
                 "  - policy: WARNING/ERROR groups are blocking unless covered by exact rule + findingPath exceptions"
                 "  - report separates raw, suppressed and blocking finding groups: reports/mobsfscan.txt"
             )
+            if (
+                $Context.Config.PSObject.Properties.Name -contains "ExceptionRegistryPath" -and
+                (Test-Path -LiteralPath $Context.Config.ExceptionRegistryPath -PathType Leaf)
+            ) {
+                $registry = Get-Content -Raw -LiteralPath $Context.Config.ExceptionRegistryPath -Encoding utf8 | ConvertFrom-Json -ErrorAction Stop
+                foreach ($exception in @($registry.exceptions | Where-Object { [string]$_.tool -eq "mobsfscan" })) {
+                    $lines += "  - exception $($exception.id): rule=$($exception.rule); findingPath=$($exception.findingPath)"
+                }
+            }
+            return $lines
         }
         "osv-scan" {
-            return @("osv-scan", "  - osv-scanner scan source --recursive --experimental-exclude .worktrees --experimental-exclude .deepsec --experimental-exclude caches: reports/osv.txt", "  - uses gradle/osv-scanner.toml when present")
+            return @(
+                "osv-scan",
+                "  - project root: $($Context.Root)",
+                "  - osv-scanner scan source --recursive --allow-no-lockfiles; excludes Android Gradle metadata and generated worktrees/caches: reports/osv.txt",
+                "  - raw findings: reports/osv.json",
+                "  - exception-filtered view: reports/osv-filtered.json",
+                "  - uses gradle/osv-scanner.toml when present"
+            )
         }
         "codeql-check" {
             $remoteScope = if ($CurrentCommit) { "matching GitHub run for local HEAD (legacy override)" } else { "latest commit on GitHub default branch" }
             return @(
                 "codeql-check"
-                "  - remote scope: $remoteScope; verifies workflow state and open CodeQL alerts"
+                "  - remote scope: $remoteScope; language: java-kotlin; verifies workflow state and open CodeQL alerts"
+                "  - network: reads GitHub workflow and alert state; PlanOnly performs no GitHub API or CLI analysis"
                 "  - local scope: current Java/Kotlin and Gradle working-tree inputs"
                 "  - a clean local HEAD already covered by the verified remote SHA is reused"
                 "  - otherwise ql automatically runs the pinned CodeQL CLI with buildTasks from config/android-check.json"
@@ -6939,7 +7022,16 @@ function Get-CheckPlan {
             return @("dependabot-check", "  - $mode", "  - gh api dependabot alerts: reports/dependabot.txt")
         }
         "pmd-check" {
-            return @("pmd-check", "  - PMD CPD duplicate scan: reports/pmd-cpd.txt")
+            $scope = @(
+                @(Get-PmdLanguageSourceDirectories -Context $Context -Language "kotlin")
+                @(Get-PmdLanguageSourceDirectories -Context $Context -Language "java")
+            ) | ForEach-Object { ([string]$_).Replace('\', '/') } | Sort-Object -Unique
+            return @(
+                "pmd-check",
+                "  - source scope: $($scope -join ', ')",
+                "  - build/generated excluded by source-directory discovery",
+                "  - PMD CPD duplicate scan: reports/pmd-cpd.txt"
+            )
         }
         "compose-stability" {
             $stabilityTasks = if ($Context.Config.PSObject.Properties.Name -contains "StabilityCheckTasks") {
@@ -6951,10 +7043,24 @@ function Get-CheckPlan {
             return @("compose-stability", "  - scope: every checks.stabilityTasks entry ($stabilityTasks); test sources are not included implicitly", "  - Gradle stabilityCheck tasks: reports/compose-stability.txt", "  - stabilityDump is never run implicitly")
         }
         "compose-rules" {
-            return @("compose-rules", "  - ktlint compose rules: reports/compose-rules-ktlint.txt", "  - detekt compose rules: reports/compose-rules-detekt.txt")
+            $ktlintTasks = if ($Context.Config.PSObject.Properties.Name -contains "KtlintTasks") { @($Context.Config.KtlintTasks) } else { @($Context.Config.KtlintTask) }
+            $detektTasks = if ($Context.Config.PSObject.Properties.Name -contains "DetektTasks") { @($Context.Config.DetektTasks) } else { @($Context.Config.DetektTask) }
+            return @(
+                "compose-rules",
+                "  - shared Gradle tasks: $((@($ktlintTasks) + @($detektTasks)) -join ', ') -> reports/compose-rules-gradle.txt",
+                "  - ktlint compose rules: reports/compose-rules-ktlint.txt",
+                "  - detekt compose rules: reports/compose-rules-detekt.txt",
+                "  - uses existing configured rule sets; no dependency or plugin changes"
+            )
         }
         "google-android-security" {
-            return @("google-android-security", "  - Android Lint with google/android-security-lints: reports/google-android-security.txt")
+            $lintTask = if ($Context.Config.PSObject.Properties.Name -contains "LintTask") { [string]$Context.Config.LintTask } else { [string]@($Context.Config.LintTasks)[0] }
+            return @(
+                "google-android-security",
+                "  - current-run Android Lint task: $lintTask",
+                "  - google/android-security-lints findings: reports/google-android-security.txt",
+                "  - stale or missing current-run lint evidence is an error"
+            )
         }
         "sentry" {
             return @("sentry", "  - debugRuntimeClasspath must contain io.sentry: reports/sentry.txt", "  - debugRuntimeClasspath must not contain Sentry replay/NDK artifacts: reports/sentry.txt", "  - releaseRuntimeClasspath must not contain io.sentry: reports/sentry.txt", "  - debug DSN is read from debug.credentials.properties sentry.dsn, <PROJECT>_SENTRY_DSN, or SENTRY_DSN")
@@ -7166,14 +7272,27 @@ function Invoke-AndroidProjectCheck {
     $global:AndroidProjectCheckLastExitCode = 0
 
     if ($Command -in @("build-check", "test-check")) {
-        Invoke-ManifestBackedAndroidCommand `
-            -Phase $(if ($Command -eq "build-check") { "build" } else { "test" }) `
-            -Root $Root `
-            -ProjectId $ProjectId `
-            -ResolveOnly:$ResolveOnly `
-            -PlanOnly:$PlanOnly `
-            -ListOnly:$ListOnly
-        return
+        $usesManifestEngine = $true
+        try {
+            $projectRoot = Resolve-AndroidProjectRoot -Start $Root
+            $manifestPath = Join-Path $projectRoot "config\android-check.json"
+            $manifest = Get-Content -Raw -LiteralPath $manifestPath -Encoding utf8 | ConvertFrom-Json -ErrorAction Stop
+            $usesManifestEngine = $null -ne $manifest.PSObject.Properties["phases"]
+        }
+        catch {
+            $usesManifestEngine = $true
+        }
+
+        if ($usesManifestEngine) {
+            Invoke-ManifestBackedAndroidCommand `
+                -Phase $(if ($Command -eq "build-check") { "build" } else { "test" }) `
+                -Root $Root `
+                -ProjectId $ProjectId `
+                -ResolveOnly:$ResolveOnly `
+                -PlanOnly:$PlanOnly `
+                -ListOnly:$ListOnly
+            return
+        }
     }
 
     if ($History -and $Command -notin @("secret-scan", "security-check")) {

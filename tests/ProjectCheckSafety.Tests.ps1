@@ -677,6 +677,10 @@ exit 0
     )
     Set-Content -LiteralPath (Join-Path $secretToolDirectory "semgrep.cmd") -Encoding ascii -Value @(
         "@echo off",
+        "if ""%~1""==""--legacy"" if ""%~2""==""--version"" (",
+        "  echo 1.171.0",
+        "  exit /b 0",
+        ")",
         "if ""%~1""==""--version"" (",
         "  echo 1.171.0",
         "  exit /b 0",

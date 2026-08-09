@@ -155,6 +155,13 @@ try {
             Findings = 1
         },
         [pscustomobject]@{
+            Name = "informational-metadata-only"
+            Json = '{"mobsfscan_version":"0.4.5","results":{"android_certificate_transparency":{"metadata":{"severity":"INFO"}}},"errors":[]}'
+            Valid = $true
+            Findings = 0
+            Advisories = 1
+        },
+        [pscustomobject]@{
             Name = "null-results"
             Json = '{"mobsfscan_version":"0.4.5","results":null,"errors":[]}'
             Valid = $false
@@ -189,6 +196,9 @@ try {
 
         Assert-Equal $case.Valid $summary.Valid "MobSF-skeeman validointi epäonnistui tilassa $($case.Name)."
         Assert-Equal $case.Findings $summary.FindingCount "MobSF-löydösmäärä epäonnistui tilassa $($case.Name)."
+        if ($case.PSObject.Properties.Name -contains "Advisories") {
+            Assert-Equal $case.Advisories $summary.AdvisoryCount "MobSF INFO -ryhmän advisory-määrä epäonnistui tilassa $($case.Name)."
+        }
     }
 }
 finally {

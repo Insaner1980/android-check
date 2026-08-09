@@ -66,9 +66,10 @@ try {
         Assert-True (-not $hasUtf8Bom) "Generoitu salaisuusskannauksen tukitiedosto sisältää UTF-8 BOMin: $supportFile"
     }
     $excludePatterns = @(Get-Content -LiteralPath $supportFiles.TruffleHogExcludePaths)
-    Assert-True ($excludePatterns -contains '(^|[\\/])reports[\\/]\.staging([\\/]|$)') "Skannerin oma reports/.staging-polku pitää rajata rekursion estämiseksi."
-    Assert-True (-not ($excludePatterns | Where-Object { $_ -match 'build' })) "Build-hakemistoja ei saa rajata perusteellisesta secret-scanista."
-    Assert-True (-not ($excludePatterns -contains '(^|[\\/])reports([\\/]|$)')) "Koko reports-hakemistoa ei saa rajata perusteellisesta secret-scanista."
+    Assert-True ($excludePatterns -contains '(^|[\\/])reports([\\/]|$)') "Skannerin aiemmat raportit ja staging-polku pitää rajata rekursion estämiseksi."
+    Assert-True ($excludePatterns -contains '(^|[\\/])\.gradle([\\/]|$)') "Gradlen generoitu cache- ja työkaludata pitää rajata working tree -secret-scanista."
+    Assert-True ($excludePatterns -contains '(^|[\\/])build([\\/]|$)') "Generoidut build-hakemistot pitää rajata working tree -secret-scanista."
+    Assert-True ($excludePatterns -contains '(^|[\\/])\.deepsec[\\/]data([\\/]|$)') "DeepSecin generoitu analyysidata pitää rajata working tree -secret-scanista."
 
     $gitleaksResult = & $androidModule {
         param($Context)
@@ -174,9 +175,9 @@ try {
             if ($argumentText -notmatch '(?:^|\s)--no-git-ignore(?:\s|$)') {
                 throw "Semgrep-fixture: --no-git-ignore puuttuu."
             }
-            foreach ($forbiddenExclude in @("app/build", "baselineprofile/build", "build", "reports")) {
-                if ($argumentText -match "--exclude\s+$([regex]::Escape($forbiddenExclude))(?:\s|$)") {
-                    throw "Semgrep-fixture: perusteellinen scope rajaa yhä polun '$forbiddenExclude'."
+            foreach ($requiredExclude in @(".gradle", "build", "reports", ".deepsec/data", ".superpowers", "gradle/verification-metadata.xml")) {
+                if ($argumentText -notmatch "--exclude\s+$([regex]::Escape($requiredExclude))(?:\s|$)") {
+                    throw "Semgrep-fixture: generoitu polku '$requiredExclude' ei ole rajattu pois."
                 }
             }
             Write-SemgrepFixtureJson -Arguments $Arguments

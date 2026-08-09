@@ -107,6 +107,10 @@ try {
 '@
     New-LintReportWriter -Path (Join-Path $multiModuleRoot "gradlew.bat") -IssueId "PluralsCandidate" -Severity "Warning"
 
+    $multiModulePlan = Invoke-AndroidProjectCheck -Command "google-android-security" -Root $multiModuleRoot -PlanOnly 6>&1 | Out-String
+    Assert-True ($multiModulePlan -match [regex]::Escape(":app:lintDebug")) "Google Android Security -suunnitelma ei kerro ajettavaa debug-lint-tehtävää."
+    Assert-True ($multiModulePlan -match "current-run") "Google Android Security -suunnitelma ei vaadi nykyajon raporttia."
+
     Invoke-AndroidProjectCheck -Command "google-android-security" -Root $multiModuleRoot 6>&1 | Out-Null
     Assert-Equal 0 $global:AndroidProjectCheckLastExitCode "App-moduulin checkDependencies-ajo ei saa vaatia erillistä XML-raporttia jokaiselta lintTasks-listan moduulilta."
     $multiModuleReport = Get-Content -Raw -LiteralPath (Join-Path $multiModuleRoot "reports\google-android-security.txt")

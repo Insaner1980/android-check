@@ -34,6 +34,21 @@ $plan = & (Join-Path $root "tools\Install-AndroidCheckTools.ps1") 6>&1 | Out-Str
 Assert-True ($plan -match "PLAN_ONLY") "Asennusskriptin oletustila ei ole muutoksia tekematon."
 Assert-True ($plan -notmatch "ASENNETTU .+ ->") "PlanOnly ei saa asentaa tyokaluja."
 
+$mobSfDefinition = @($lock.tools | Where-Object { $_.id -eq "mobsfscan" }) | Select-Object -First 1
+$mobSfExecutable = Join-Path (Join-Path (Join-Path $root ".tools\mobsfscan") $mobSfDefinition.version) $mobSfDefinition.localExecutable
+$mobSfRunnable = $false
+if (Test-Path -LiteralPath $mobSfExecutable -PathType Leaf) {
+    try {
+        $mobSfVersionOutput = & $mobSfExecutable @($mobSfDefinition.versionArguments) 2>&1 | Out-String
+        $mobSfRunnable = $LASTEXITCODE -eq 0 -and $mobSfVersionOutput -match [regex]::Escape([string]$mobSfDefinition.version)
+    }
+    catch {
+        $mobSfRunnable = $false
+    }
+}
+$expectedMobSfState = if ($mobSfRunnable) { "ASENNETTU" } elseif (Test-Path -LiteralPath $mobSfExecutable -PathType Leaf) { "RIKKI" } else { "PUUTTUU" }
+Assert-True ($plan -match "mobsfscan $([regex]::Escape([string]$mobSfDefinition.version)): $expectedMobSfState") "Asennussuunnitelma ei erota toimivaa ja rikkoutunutta mobsfscan-asennusta."
+
 $explicitPlan = & (Join-Path $root "tools\Install-AndroidCheckTools.ps1") -PlanOnly 6>&1 | Out-String
 Assert-True ($explicitPlan -match "PLAN_ONLY") "Eksplisiittinen -PlanOnly ei toimi raporttien ohjeistamalla tavalla."
 Assert-True ($explicitPlan -notmatch "ASENNETTU .+ ->") "Eksplisiittinen -PlanOnly ei saa asentaa tyokaluja."

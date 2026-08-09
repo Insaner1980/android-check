@@ -62,6 +62,8 @@ Assert-True ($defaultPlan -match "gitleaks history") "Secret-scanin oletuksesta 
 Assert-True ($defaultPlan -match "trufflehog history") "Secret-scanin oletuksesta puuttuu TruffleHogin Git-historia."
 Assert-True ($defaultPlan -match "archive depth 2") "Secret-scanin oletuksesta puuttuu Gitleaksin arkistokattavuus."
 Assert-True ($defaultPlan -match "binaries and archives included") "Secret-scanin oletuksesta puuttuu TruffleHogin binääri- ja arkistokattavuus."
+Assert-True ($defaultPlan -match "redacted" -and $defaultPlan -match "Raw") "Secret-scanin suunnitelma ei kerro, että secret-arvot ja Raw-kentat poistetaan raporteista."
+Assert-True ($defaultPlan -match "scanner runtime/data/reports") "Secret-scanin suunnitelma ei kerro skanneridatan ja aiempien raporttien poissulusta."
 Assert-True ($historyPlan -match "gitleaks history") "History-suunnitelmasta puuttuu Gitleaksin Git-historia."
 Assert-True ($historyPlan -match "trufflehog history") "History-suunnitelmasta puuttuu TruffleHogin Git-historia."
 Assert-True ($invalidHistoryPlan -match "HISTORY_SCOPE_INVALID") "-History pitää hylätä muilta kuin secret-scan- ja security-check-komennoilta."

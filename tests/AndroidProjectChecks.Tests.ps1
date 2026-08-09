@@ -30,11 +30,9 @@ $codeQlWrapperProjectRoots = @(
     "C:\Dev\Corners_Apart_Android",
     "C:\Dev\dBcheck",
     "C:\Dev\DropHold",
-    "C:\Dev\KnitTools-fable-ui",
     "C:\Dev\KnitTools",
     "C:\Dev\Numeris_Android",
     "C:\Dev\fonecheck",
-    "C:\Dev\runcheck-ui-uudistus-v2",
     "C:\Dev\runcheck"
 )
 $osvWrapperProjectRoots = @(
@@ -45,11 +43,9 @@ $osvWrapperProjectRoots = @(
     "C:\Dev\DropHold",
     "C:\Dev\Duplicates-Android",
     "C:\Dev\KnitTools",
-    "C:\Dev\KnitTools-fable-ui",
     "C:\Dev\Numeris_Android",
     "C:\Dev\fonecheck",
-    "C:\Dev\runcheck",
-    "C:\Dev\runcheck-ui-uudistus-v2"
+    "C:\Dev\runcheck"
 )
 $wrapperNames = @(
     "lc",
@@ -415,7 +411,7 @@ Assert-True (-not $moduleSource.Contains("Invoke-WebRequest")) "Tavallinen tarki
 Assert-True ($moduleSource -match "Get-SecretScanExcludePatterns") "Secret scanin rajattua ajonaikaisten polkujen suojausta ei ole."
 Assert-True (-not $moduleSource.Contains('(^|[\\/])caches([\\/]|$)')) "Perusteellinen secret scan ei saa ohittaa yleistä caches-hakemistoa."
 Assert-True (-not $moduleSource.Contains('(^|[\\/])jdks([\\/]|$)')) "Perusteellinen secret scan ei saa ohittaa yleistä jdks-hakemistoa."
-Assert-True ($moduleSource.Contains('(^|[\\/])reports[\\/]\.staging([\\/]|$)')) "Secret scanin pitää rajata vain oma käynnissä oleva reports/.staging-polku."
+Assert-True ($moduleSource.Contains('(^|[\\/])reports([\\/]|$)')) "Secret scanin pitää rajata aiemmat tarkistusraportit pois."
 Assert-True ($moduleSource.Contains('(^|[\\/])node_modules([\\/]|$)')) "Secret scanin pitää rajata kolmannen osapuolen node_modules-puut."
 Assert-True (-not $moduleSource.Contains('(^|[\\/])debug\.credentials\.properties$')) "Secret scan ei saa ohittaa koko debug.credentials.properties-tiedostoa."
 Assert-True (-not $moduleSource.Contains('(^|[\\/])app[\\/]google-services\.json$')) "Secret scan ei saa ohittaa koko google-services.json-tiedostoa."
@@ -654,7 +650,7 @@ if ($mobSfStart -ge 0 -and $deepSecStart -gt $mobSfStart) {
     Assert-Regression ($mobSfSource -match "mobSfSummary\.FindingCount") "MobSFscan-JSON-loydokset pitaa varmistaa exit-koodista riippumatta."
     Assert-Regression ($mobSfSource -match "Raw finding groups") "MobSF-raportin pitaa erottaa raakaloydot suppressioiden jalkeisista löydöksistä."
     Assert-Regression ($mobSfSource -match "Blocking finding groups") "MobSF-raportin pitaa nimetä estävät löytöryhmät erikseen."
-    Assert-Regression ($mobSfSource -match 'AdvisoryCount \$mobSfSummary\.SuppressedCount') "MobSF-suppressioiden pitaa nakya julkaistussa yhteenvedossa varoituksina."
+    Assert-Regression ($mobSfSource -match 'SuppressionCount \$mobSfSummary\.SuppressedCount') "MobSF-suppressioiden pitaa sailyä semanttisessa tuloksessa ilman varoitusluokitusta."
     Assert-Regression ($mobSfSource -match 'Scope \$scanPaths') "MobSF-run-manifestin pitaa julkaista todelliset source-set-polut."
     Assert-Regression ($mobSfSource -match 'JSON: mobsfscan\.json') "MobSF-raportti ei saa viitata julkaisemisen jalkeen kadonneeseen staging-polkuun."
 }

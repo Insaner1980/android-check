@@ -119,6 +119,47 @@ function New-TestProject {
     $root
 }
 
+function New-LegacyTestProject {
+    $root = Join-Path ([IO.Path]::GetTempPath()) ("android-manifest-engine-legacy-$([guid]::NewGuid().ToString('N'))")
+    New-Item -ItemType Directory -Path (Join-Path $root "app\src\main") -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $root "config\semgrep") -Force | Out-Null
+    Set-Content -LiteralPath (Join-Path $root "settings.gradle.kts") -Value 'include(":app")' -Encoding UTF8
+    Set-Content -LiteralPath (Join-Path $root "gradlew.bat") -Value "@exit /b 91" -Encoding Ascii
+    Set-Content -LiteralPath (Join-Path $root "app\build.gradle.kts") -Value 'plugins { id("com.android.application") }' -Encoding UTF8
+    Set-Content -LiteralPath (Join-Path $root "config\semgrep\fixture.yml") -Value 'rules: []' -Encoding UTF8
+    Set-Content -LiteralPath (Join-Path $root "config\check-exceptions.json") -Value '{"schemaVersion":1,"exceptions":[]}' -Encoding UTF8
+    [ordered]@{
+        schemaVersion = 1
+        exceptionsFile = "config/check-exceptions.json"
+        projectId = "legacy-fixture"
+        modules = @(
+            [ordered]@{
+                path = ":app"
+                relativePath = "app"
+                kind = "android-application"
+                required = $true
+                variants = @("debug")
+                sourceSets = @("main")
+            }
+        )
+        buildTasks = @(":app:assembleDebug")
+        testTasks = @(":app:testDebugUnitTest")
+        includedBuilds = @()
+        checks = [ordered]@{
+            ktlintTasks = @(":app:ktlintCheck")
+            detektTasks = @(":app:detekt")
+            lintTasks = @(":app:lintDebug")
+            stabilityTasks = @()
+            dependencyConfigurations = @("debugRuntimeClasspath")
+            dependencyCheckTasks = @(":app:dependencyCheckAnalyze")
+            semgrepConfig = "config/semgrep/fixture.yml"
+        }
+    } |
+        ConvertTo-Json -Depth 20 |
+        Set-Content -LiteralPath (Join-Path $root "config\android-check.json") -Encoding UTF8
+    $root
+}
+
 if (-not (Test-Path -LiteralPath $engineModulePath -PathType Leaf)) {
     throw "Manifest engine module is missing: $engineModulePath"
 }
@@ -502,6 +543,13 @@ includeBuild("build-logic")
     $publicTestPlan = Invoke-AndroidProjectCheck -Command "test-check" -Root $cornersClone -PlanOnly 6>&1 | Out-String
     Assert-True ($publicTestPlan -match "capability.*:app:testDebugUnitTest") "Julkinen tc/test-check PlanOnly ei näyttänyt capability-tarvetta."
     Assert-Equal 0 $global:AndroidProjectCheckLastExitCode "Julkinen test-check PlanOnly palautti virheen."
+
+    $legacyRoot = New-LegacyTestProject
+    $temporaryRoots.Add($legacyRoot)
+    $legacyBuildPlan = Invoke-AndroidProjectCheck -Command "build-check" -Root $legacyRoot -PlanOnly 6>&1 | Out-String
+    Assert-True ($legacyBuildPlan -match "build-check") "Legacy-manifestin julkinen build-check ei käyttänyt build-backendia."
+    Assert-True ($legacyBuildPlan -match ":app:assembleDebug") "Legacy-manifestin julkinen build-check ei näyttänyt manifestin tehtävää."
+    Assert-Equal 0 $global:AndroidProjectCheckLastExitCode "Legacy-manifestin julkinen build-check PlanOnly palautti virheen."
 
     "ProjectCheckManifestEngine.Tests.ps1: OK"
 }

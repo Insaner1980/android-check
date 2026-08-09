@@ -13,6 +13,7 @@ $ErrorActionPreference = "Stop"
 $sharedRoot = Split-Path -Parent $PSScriptRoot
 $lockPath = Join-Path $sharedRoot "config\tools.lock.json"
 $toolsRoot = Join-Path $sharedRoot ".tools"
+Import-Module (Join-Path $PSScriptRoot "CheckRuntime.psm1") -Force
 
 function Get-Lock {
     $lock = Get-Content -Raw -LiteralPath $lockPath -Encoding utf8 | ConvertFrom-Json -ErrorAction Stop
@@ -20,6 +21,31 @@ function Get-Lock {
         throw "Tuntematon tools.lock.json schemaVersion: $($lock.schemaVersion)"
     }
     return $lock
+}
+
+function Get-LocalToolState {
+    param(
+        [Parameter(Mandatory)]$Definition,
+        [Parameter(Mandatory)][string]$Executable
+    )
+
+    if (-not (Test-Path -LiteralPath $Executable -PathType Leaf)) {
+        return "PUUTTUU"
+    }
+    try {
+        $versionResult = Invoke-ManagedProcess `
+            -Executable $Executable `
+            -Arguments @($Definition.versionArguments) `
+            -WorkingDirectory $sharedRoot `
+            -TimeoutSeconds 30
+        $versionText = "$($versionResult.StandardOutput)`n$($versionResult.StandardError)"
+        if ($versionResult.ExitCode -eq 0 -and $versionText -match [regex]::Escape([string]$Definition.version)) {
+            return "ASENNETTU"
+        }
+    }
+    catch {
+    }
+    return "RIKKI"
 }
 
 function Remove-StagingDirectory {
@@ -146,7 +172,7 @@ foreach ($definition in $definitions) {
     $localExecutable = Join-Path (Join-Path (Join-Path $toolsRoot $definition.id) $definition.version) ([string]$definition.localExecutable)
     $artifactUrlProperty = $definition.PSObject.Properties["artifactUrl"]
     $installable = $null -ne $artifactUrlProperty -and -not [string]::IsNullOrWhiteSpace([string]$artifactUrlProperty.Value)
-    $state = if (Test-Path -LiteralPath $localExecutable -PathType Leaf) { "ASENNETTU" } else { "PUUTTUU" }
+    $state = Get-LocalToolState -Definition $definition -Executable $localExecutable
     Write-Output "$($definition.id) $($definition.version): $state; installable=$installable; source=$($definition.source)"
     if ($Install) {
         if (-not $installable) {
