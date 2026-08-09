@@ -5252,6 +5252,7 @@ function Invoke-MobSfScanCommand {
         -Name "mobsfscan" `
         -Report $reportPath `
         -ExitCode $code `
+        -FindingCount $mobSfSummary.FindingCount `
         -AdvisoryCount $mobSfSummary.AdvisoryCount `
         -SuppressionCount $mobSfSummary.SuppressedCount `
         -Scope $scanPaths

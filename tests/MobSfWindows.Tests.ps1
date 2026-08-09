@@ -21,6 +21,7 @@ Assert-True ($moduleSource -match "Resolve-LockedToolExecutable -Id 'semgrep'") 
 Assert-True ($moduleSource -match [regex]::Escape('Invoke-MobSfScan.py')) "MobSF Windows -ajo ei kayta yhteensopivuuskaynnistinta."
 Assert-True ($moduleSource -match [regex]::Escape('venv\Scripts\python.exe')) "MobSF Windows -ajo ei kayta MobSF:n omaa Python-ymparistoa."
 Assert-True ($moduleSource -match 'SuppressionCount \$mobSfSummary\.SuppressedCount') "MobSF-suppressiot luokitellaan virheellisesti yhteenvedon varoituksiksi."
+Assert-True ($moduleSource -match 'FindingCount \$mobSfSummary\.FindingCount') "MobSF-loydosmaara ei vality yhteiseen ajomanifestiin."
 
 $pythonTest = Join-Path $PSScriptRoot "MobSfWindows.Tests.py"
 & python $pythonTest
